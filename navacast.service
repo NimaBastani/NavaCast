@@ -1,0 +1,17 @@
+[Unit]
+Description=NavaCast radio, AutoDJ, and TeamSpeak
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set User= to the account that owns the files in WorkingDirectory.
+User=navacast
+WorkingDirectory=/opt/navacast/navacast-ubuntu-x64
+ExecStart=/opt/navacast/navacast-ubuntu-x64/navad --config navad.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

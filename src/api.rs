@@ -30,6 +30,7 @@ static DIST: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/web/dist");
 pub struct ApiState {
     pub store: Arc<Store>,
     pub engine: Arc<Engine>,
+    pub data_dir: PathBuf,
     pub media_root: PathBuf,
     pub max_upload: u64,
     pub stream_public_url: String,
@@ -39,6 +40,7 @@ pub struct ApiState {
     pub fails: FailWindow,
     pub recordings_root: PathBuf,
     pub teamspeak: Arc<TeamSpeak>,
+    pub sources: Arc<crate::sources::Hub>,
 }
 
 pub struct ApiHandle {
@@ -112,10 +114,11 @@ fn handle(sock: TcpStream, peer: SocketAddr, state: Arc<ApiState>) -> std::io::R
     };
     let head = match icy::parse_head(&bytes) {
         Ok(h) => h,
-        Err(_) => return write_json(reader.get_mut(), 400, json!({"error":"bad request","code":"invalid"})),
+        Err(_) => return write_json(reader.get_mut(), 400, json!({"error":"bad request","code":"invalid"}), false),
     };
+    let public = head.path.starts_with("/api/public");
     if head.method == "OPTIONS" {
-        return write_json(reader.get_mut(), 204, json!({}));
+        return write_json(reader.get_mut(), 204, json!({}), public);
     }
     let socket_ip = peer.ip().to_string();
     let ip = client_ip(&peer.to_string(), head.get("x-forwarded-for"), &state.trusted);
@@ -123,7 +126,7 @@ fn handle(sock: TcpStream, peer: SocketAddr, state: Arc<ApiState>) -> std::io::R
     let is_upload = head.method == "POST" && (head.path == "/api/media" || head.path.ends_with("/replace"));
     let cap = if is_upload { state.max_upload.saturating_add(4096) } else { 1 << 20 };
     if len > cap {
-        return write_json(reader.get_mut(), 413, json!({"error":"too large","code":"too_large"}));
+        return write_json(reader.get_mut(), 413, json!({"error":"too large","code":"too_large"}), public);
     }
     let mut body = vec![0u8; len as usize];
     if len > 0 {
@@ -135,8 +138,25 @@ fn handle(sock: TcpStream, peer: SocketAddr, state: Arc<ApiState>) -> std::io::R
         Ok(out) => write_raw(reader.get_mut(), out),
         Err(err) => {
             let (code_name, status) = code_of(&err);
-            write_json(reader.get_mut(), status, json!({"error": err.to_string(), "code": code_name}))
+            write_json(reader.get_mut(), status, json!({"error": err.to_string(), "code": code_name}), public)
         }
+    }
+}
+
+const SECURITY_HEADERS: &str = "\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Referrer-Policy: no-referrer\r\n\
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'\r\n\
+Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n\
+Cross-Origin-Opener-Policy: same-origin\r\n\
+Cross-Origin-Resource-Policy: same-origin\r\n";
+
+fn cors_headers(public: bool) -> &'static str {
+    if public {
+        "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n"
+    } else {
+        ""
     }
 }
 
@@ -147,21 +167,23 @@ fn write_raw(sock: &mut TcpStream, out: HttpOut) -> std::io::Result<()> {
         format!("Content-Disposition: {}\r\n", out.disposition)
     };
     let text = format!(
-        "HTTP/1.0 {} {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n\r\n",
-        out.code, status_text(out.code), out.content_type, disposition, out.body.len()
+        "HTTP/1.0 {} {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n{}{}Cache-Control: no-store\r\n\r\n",
+        out.code, status_text(out.code), out.content_type, disposition, out.body.len(), cors_headers(out.cors_public), SECURITY_HEADERS
     );
     sock.write_all(text.as_bytes())?;
     sock.write_all(&out.body)?;
     Ok(())
 }
 
-fn write_json(sock: &mut TcpStream, code: u16, value: Value) -> std::io::Result<()> {
+fn write_json(sock: &mut TcpStream, code: u16, value: Value, public: bool) -> std::io::Result<()> {
     let body = if code == 204 { Vec::new() } else { serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()) };
     let ctype = if code == 204 { "text/plain" } else { "application/json" };
     let text = format!(
-        "HTTP/1.0 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.0 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{}{}Cache-Control: no-store\r\n\r\n",
         status_text(code),
-        body.len()
+        body.len(),
+        cors_headers(public),
+        SECURITY_HEADERS
     );
     sock.write_all(text.as_bytes())?;
     sock.write_all(&body)?;
@@ -212,97 +234,118 @@ fn mime_of(path: &str) -> &'static str {
 
 fn dispatch_api(state: &ApiState, method: &str, segs: &[&str], head: &Head, body: &[u8], ip: &str, socket_ip: &str) -> Result<(u16, Value), Error> {
     match (method, segs) {
-        ("POST", ["api", "login"]) => login(state, body, ip),
-        ("GET", ["api", "health"]) => { let u = require_user(state, head, ip)?; Ok((200, health(state, true, Some(&u)))) }
+        ("POST", ["api", "login"]) => login(state, body, ip, socket_ip),
+        ("GET", ["api", "health"]) => { let u = require_user(state, head, ip, socket_ip)?; Ok((200, health(state, true, Some(&u)))) }
         ("GET", ["api", "public", "health"]) => Ok((200, json!({"ok": true}))),
         ("GET", ["api", "public", "stations", slug]) => public_station(state, slug, head, socket_ip),
-        ("GET", ["api", "me"]) => { let u = require_user(state, head, ip)?; account_json(state, &u) }
-        ("GET", ["api", "stations"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Stations)?; list_visible_stations(state, &u) }
-        ("POST", ["api", "stations"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Stations)?; create_station(state, &u, body) }
-        ("DELETE", ["api", "stations", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; delete_station(state, &u.username, id) }
-        ("GET", ["api", "bots"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Bots)?; Ok((200, state.teamspeak.list_json(viewer(&u))?)) }
-        ("POST", ["api", "bots"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Bots)?; create_output(state, &u, body) }
-        ("POST", ["api", "bots", "master"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; set_master(state, &u.username, body) }
-        ("PATCH", ["api", "bots", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; update_output(state, &u, id, body) }
-        ("DELETE", ["api", "bots", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; delete_output(state, &u.username, id) }
-        ("POST", ["api", "bots", id, action]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; output_action(state, &u.username, id, action, body) }
-        ("GET", ["api", "stations", id, "outputs"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; Ok((200, state.teamspeak.station_board(id, viewer(&u))?)) }
-        ("POST", ["api", "stations", id, "outputs"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; station_outputs(state, &u, id, body) }
-        ("GET", ["api", "mounts"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; list_mounts(state, &u, head, socket_ip) }
-        ("POST", ["api", "mounts"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; create_mount(state, &u, body) }
-        ("PATCH", ["api", "mounts", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; update_mount(state, &u, id, body) }
-        ("DELETE", ["api", "mounts", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; delete_mount(state, &u.username, id) }
-        ("POST", ["api", "mounts", id, "disconnect"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; disconnect(state, &u.username, id) }
-        ("POST", ["api", "mounts", id, "metadata"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; set_meta(state, id, body) }
-        ("POST", ["api", "mounts", id, "password"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; rotate_source_password(state, &u.username, id, body) }
-        ("GET", ["api", "mounts", id, "queue"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; queue_get(state, id) }
-        ("POST", ["api", "mounts", id, "queue", action]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; queue_post(state, &u.username, id, action, body) }
-        ("POST", ["api", "mounts", id, "seek"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; seek_mount(state, &u.username, id, body) }
-        ("POST", ["api", "mounts", id, "jump"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; jump_mount(state, &u.username, id, body) }
-        ("POST", ["api", "mounts", id, "play-next"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; play_next_mount(state, &u.username, id, body) }
-        ("POST", ["api", "mounts", id, "play"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; hold_mount(state, &u.username, id, false) }
-        ("POST", ["api", "mounts", id, "pause"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; hold_mount(state, &u.username, id, true) }
-        ("GET", ["api", "mounts", id, "listeners"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; listeners_get(state, id) }
-        ("POST", ["api", "mounts", id, "listeners", "kick"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; kick_all(state, &u.username, id) }
-        ("POST", ["api", "mounts", id, "listeners", lid, "kick"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; kick_one(state, &u.username, id, lid) }
-        ("POST", ["api", "mounts", id, "record", "start"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; start_record(state, &u.username, id, body) }
-        ("POST", ["api", "mounts", id, "record", "stop"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; stop_record(state, &u.username, id) }
-        ("GET", ["api", "mounts", id, "recordings"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; list_recordings(state, id) }
-        ("DELETE", ["api", "mounts", id, "recordings"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; delete_recordings(state, &u.username, id) }
-        ("DELETE", ["api", "mounts", id, "recordings", rid]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; delete_recording(state, &u.username, id, rid) }
-        ("POST", ["api", "mounts", id, "recordings", rid, "jump"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; replay_recording(state, &u.username, id, rid, true) }
-        ("POST", ["api", "mounts", id, "recordings", rid, "queue"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; replay_recording(state, &u.username, id, rid, false) }
-        ("GET", ["api", "media"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Library)?; list_media(state, &u, head) }
-        ("POST", ["api", "media"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Library)?; upload(state, &u, head, body) }
-        ("POST", ["api", "media", "import"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Import)?; import_media(state, &u, body) }
-        ("PATCH", ["api", "media", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; tag_media(state, &u.username, id, body) }
-        ("POST", ["api", "media", id, "replace"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; replace_media(state, &u, id, head, body) }
-        ("DELETE", ["api", "media", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; delete_media(state, &u.username, id) }
-        ("GET", ["api", "playlists"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; list_playlists(state, &u, head) }
-        ("POST", ["api", "playlists"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; create_playlist(state, &u, body) }
-        ("POST", ["api", "playlists", id, "items"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; add_item(state, &u.username, id, body) }
-        ("POST", ["api", "playlists", id, "reorder"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; reorder_playlist(state, &u.username, id, body) }
-        ("DELETE", ["api", "playlists", id, "items", item]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; delete_playlist_item(state, &u.username, id, item) }
-        ("DELETE", ["api", "playlists", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; delete_playlist(state, &u.username, id) }
-        ("GET", ["api", "schedules"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Schedules)?; list_schedules(state, &u, head) }
-        ("POST", ["api", "schedules"]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Schedules)?; add_schedule(state, &u, body) }
-        ("PATCH", ["api", "schedules", id]) => { let u = require_user(state, head, ip)?; permit(state, &u, Perm::Schedules)?; see_schedule(state, &u, id)?; update_schedule(state, &u.username, id, body) }
-        ("GET", ["api", "live"]) => { let u = require_user(state, head, ip)?; live_for(state, &u, head, socket_ip) }
-        ("GET", ["api", "audit"]) => { let u = require_user(state, head, ip)?; list_audit(state, &u, head) }
-        ("GET", ["api", "users"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; list_users(state) }
-        ("POST", ["api", "users"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; create_user(state, &u, body) }
-        ("GET", ["api", "users", id]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; user_live(state, id) }
-        ("PATCH", ["api", "users", id]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; update_user(state, &u, id, body) }
-        ("DELETE", ["api", "users", id]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; delete_account(state, &u.username, id) }
-        ("GET", ["api", "tokens"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; list_tokens(state) }
-        ("POST", ["api", "tokens"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; create_token(state, &u, body) }
-        ("PATCH", ["api", "tokens", id]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; update_token(state, &u, id, body) }
-        ("DELETE", ["api", "tokens", id]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; revoke_token(state, &u, id) }
-        ("POST", ["api", "tokens", id, "rotate"]) => { let u = require_user(state, head, ip)?; owner_only(state, &u)?; rotate_token(state, &u, id) }
-        ("POST", ["api", "tokens", "rotate"]) => rotate(state, head, ip),
+        ("GET", ["api", "me"]) => { let u = require_user(state, head, ip, socket_ip)?; account_json(state, &u) }
+        ("GET", ["api", "stations"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Stations)?; list_visible_stations(state, &u) }
+        ("POST", ["api", "stations"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Stations)?; create_station(state, &u, body) }
+        ("DELETE", ["api", "stations", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; delete_station(state, &u.username, id) }
+        ("GET", ["api", "bots"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Bots)?; Ok((200, state.teamspeak.list_json(viewer(&u))?)) }
+        ("POST", ["api", "bots"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Bots)?; create_output(state, &u, body) }
+        ("POST", ["api", "bots", "master"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; set_master(state, &u.username, body) }
+        ("PATCH", ["api", "bots", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; update_output(state, &u, id, body) }
+        ("DELETE", ["api", "bots", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; delete_output(state, &u.username, id) }
+        ("POST", ["api", "bots", id, action]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Bots)?; see_bot(state, &u, id)?; output_action(state, &u.username, id, action, body) }
+        ("GET", ["api", "stations", id, "outputs"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; Ok((200, state.teamspeak.station_board(id, viewer(&u))?)) }
+        ("POST", ["api", "stations", id, "outputs"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Stations)?; see_station(state, &u, id)?; station_outputs(state, &u, id, body) }
+        ("GET", ["api", "mounts"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; list_mounts(state, &u, head, socket_ip) }
+        ("POST", ["api", "mounts"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; create_mount(state, &u, body) }
+        ("PATCH", ["api", "mounts", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; update_mount(state, &u, id, body) }
+        ("DELETE", ["api", "mounts", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; delete_mount(state, &u.username, id) }
+        ("POST", ["api", "mounts", id, "disconnect"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; disconnect(state, &u.username, id) }
+        ("POST", ["api", "mounts", id, "metadata"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; set_meta(state, id, body) }
+        ("POST", ["api", "mounts", id, "password"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; rotate_source_password(state, &u.username, id, body) }
+        ("GET", ["api", "mounts", id, "queue"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; queue_get(state, id) }
+        ("POST", ["api", "mounts", id, "queue", action]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; queue_post(state, &u.username, id, action, body) }
+        ("POST", ["api", "mounts", id, "seek"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; seek_mount(state, &u.username, id, body) }
+        ("POST", ["api", "mounts", id, "jump"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; jump_mount(state, &u.username, id, body) }
+        ("POST", ["api", "mounts", id, "play-next"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; play_next_mount(state, &u.username, id, body) }
+        ("POST", ["api", "mounts", id, "play"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; hold_mount(state, &u.username, id, false) }
+        ("POST", ["api", "mounts", id, "pause"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; hold_mount(state, &u.username, id, true) }
+        ("GET", ["api", "mounts", id, "listeners"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; listeners_get(state, id) }
+        ("POST", ["api", "mounts", id, "listeners", "kick"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; kick_all(state, &u.username, id) }
+        ("POST", ["api", "mounts", id, "listeners", lid, "kick"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Listeners)?; see_mount(state, &u, id)?; kick_one(state, &u.username, id, lid) }
+        ("POST", ["api", "mounts", id, "record", "start"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; start_record(state, &u.username, id, body) }
+        ("POST", ["api", "mounts", id, "record", "stop"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; stop_record(state, &u.username, id) }
+        ("GET", ["api", "mounts", id, "recordings"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; list_recordings(state, id) }
+        ("DELETE", ["api", "mounts", id, "recordings"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; delete_recordings(state, &u.username, id) }
+        ("DELETE", ["api", "mounts", id, "recordings", rid]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; delete_recording(state, &u.username, id, rid) }
+        ("POST", ["api", "mounts", id, "recordings", rid, "jump"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; replay_recording(state, &u.username, id, rid, true) }
+        ("POST", ["api", "mounts", id, "recordings", rid, "queue"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Recordings)?; see_mount(state, &u, id)?; see_recording(state, &u, rid)?; replay_recording(state, &u.username, id, rid, false) }
+        ("GET", ["api", "media"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; list_media(state, &u, head) }
+        ("POST", ["api", "media"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; upload(state, &u, head, body) }
+        ("POST", ["api", "media", "import"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Import)?; import_media(state, &u, body) }
+        ("GET", ["api", "media", "sources"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; source_jobs(state, &u) }
+        ("POST", ["api", "media", "sources"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; source_begin(state, &u, body) }
+        ("GET", ["api", "media", "sources", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; source_job(state, &u, id) }
+        ("GET", ["api", "settings", "sources"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; source_settings_get(state) }
+        ("PATCH", ["api", "settings", "sources"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; source_settings_set(state, &u, body) }
+        ("PATCH", ["api", "media", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; tag_media(state, &u.username, id, body) }
+        ("POST", ["api", "media", id, "replace"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; replace_media(state, &u, id, head, body) }
+        ("DELETE", ["api", "media", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Library)?; see_media(state, &u, id)?; delete_media(state, &u.username, id) }
+        ("GET", ["api", "playlists"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; list_playlists(state, &u, head) }
+        ("POST", ["api", "playlists"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; create_playlist(state, &u, body) }
+        ("POST", ["api", "playlists", id, "items"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; add_item(state, &u.username, id, body) }
+        ("POST", ["api", "playlists", id, "reorder"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; reorder_playlist(state, &u.username, id, body) }
+        ("DELETE", ["api", "playlists", id, "items", item]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; delete_playlist_item(state, &u.username, id, item) }
+        ("DELETE", ["api", "playlists", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Playlists)?; see_playlist(state, &u, id)?; delete_playlist(state, &u.username, id) }
+        ("GET", ["api", "schedules"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Schedules)?; list_schedules(state, &u, head) }
+        ("POST", ["api", "schedules"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Schedules)?; add_schedule(state, &u, body) }
+        ("PATCH", ["api", "schedules", id]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Schedules)?; see_schedule(state, &u, id)?; update_schedule(state, &u.username, id, body) }
+        ("GET", ["api", "live"]) => { let u = require_user(state, head, ip, socket_ip)?; live_for(state, &u, head, socket_ip) }
+        ("GET", ["api", "audit"]) => { let u = require_user(state, head, ip, socket_ip)?; list_audit(state, &u, head) }
+        ("GET", ["api", "users"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; list_users(state) }
+        ("POST", ["api", "users"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; create_user(state, &u, body) }
+        ("GET", ["api", "users", id]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; user_live(state, id) }
+        ("PATCH", ["api", "users", id]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; update_user(state, &u, id, body) }
+        ("DELETE", ["api", "users", id]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; delete_account(state, &u.username, id) }
+        ("GET", ["api", "tokens"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; list_tokens(state) }
+        ("POST", ["api", "tokens"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; create_token(state, &u, body) }
+        ("PATCH", ["api", "tokens", id]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; update_token(state, &u, id, body) }
+        ("DELETE", ["api", "tokens", id]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; revoke_token(state, &u, id) }
+        ("POST", ["api", "tokens", id, "rotate"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; rotate_token(state, &u, id) }
+        ("POST", ["api", "tokens", "rotate"]) => rotate(state, head, ip, socket_ip),
+        ("GET", ["api", "backups"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; list_backups(state) }
+        ("POST", ["api", "backups"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; create_backup(state, &u) }
+        ("POST", ["api", "backups", name, "restore"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; restore_backup(state, &u, name) }
+        ("GET", ["api", "webhook"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; Ok((200, crate::webhook::public_view(&state.store))) }
+        ("PUT", ["api", "webhook"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; save_webhook(state, &u, body) }
+        ("POST", ["api", "webhook"]) => { let u = require_user(state, head, ip, socket_ip)?; owner_only(state, &u)?; save_webhook(state, &u, body) }
+        ("POST", ["api", "mounts", id, "qualities"]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; add_quality(state, &u, id, body) }
+        ("DELETE", ["api", "mounts", id, "qualities", qid]) => { let u = require_user(state, head, ip, socket_ip)?; permit(state, &u, Perm::Mounts)?; see_mount(state, &u, id)?; remove_quality(state, &u, id, qid) }
         _ => Err(Error::NotFound),
     }
 }
 
-fn login(state: &ApiState, body: &[u8], ip: &str) -> Result<(u16, Value), Error> {
-    if !state.fails.allow(ip) {
+fn rate_open(state: &ApiState, client: &str, socket: &str) -> bool {
+    state.fails.allow(socket) && (client == socket || state.fails.allow(client))
+}
+
+fn rate_fail(state: &ApiState, client: &str, socket: &str) {
+    state.fails.fail(socket);
+    if client != socket {
+        state.fails.fail(client);
+    }
+}
+
+fn login(state: &ApiState, body: &[u8], ip: &str, socket_ip: &str) -> Result<(u16, Value), Error> {
+    if !rate_open(state, ip, socket_ip) {
         return Err(Error::Limit);
     }
     #[derive(Deserialize)]
     struct Req { username: String, password: String }
     let req: Req = parse_json(body)?;
     let user = state.store.user_by_name(&req.username)?;
-    let ok = user.as_ref().map(|u| auth::verify_password(&u.password_hash, &req.password)).unwrap_or(false);
-    if !ok {
-        state.fails.fail(ip);
-        let _ = state.store.audit("", "login_fail", &req.username);
+    let ok = auth::verify_login(user.as_ref().map(|u| u.password_hash.as_str()), &req.password);
+    if !ok || user.as_ref().is_some_and(|u| u.disabled) {
+        rate_fail(state, ip, socket_ip);
+        let detail = if ok { "disabled" } else { req.username.as_str() };
+        let _ = state.store.audit("", "login_fail", detail);
         return Err(Error::Unauthorized);
     }
     let user = user.unwrap();
-    if user.disabled {
-        let _ = state.store.audit(&user.username, "login_fail", "disabled");
-        return Err(Error::Unauthorized);
-    }
     let token = auth::new_token()?;
     state.store.create_token(&user.id, "login", &auth::hash_token(&token))?;
     let _ = state.store.audit(&user.username, "login", "");
@@ -315,6 +358,8 @@ struct Actor {
     bypass: bool,
     /// May create users and tokens. An owner API token still cannot grant a switch it lacks.
     manage: bool,
+    /// Login session. An API token must not mint one of these.
+    session: bool,
     mask: Mask,
 }
 
@@ -403,44 +448,45 @@ fn apply_mask(user: &mut store::User, mask: Mask) {
     user.perm_takeover = mask.takeover;
 }
 
-fn require_user(state: &ApiState, head: &Head, ip: &str) -> Result<Actor, Error> {
+fn require_user(state: &ApiState, head: &Head, ip: &str, socket_ip: &str) -> Result<Actor, Error> {
     let header = head.get("authorization").unwrap_or("");
     let presented = header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("bearer ")).unwrap_or("").trim();
     if presented.is_empty() {
         return Err(Error::Unauthorized);
     }
-    if !state.fails.allow(ip) {
+    if !rate_open(state, ip, socket_ip) {
         return Err(Error::Limit);
     }
     let Some(hit) = state.store.authenticate_token(&auth::hash_token(presented))? else {
-        state.fails.fail(ip);
+        rate_fail(state, ip, socket_ip);
         return Err(Error::Unauthorized);
     };
     if hit.account.disabled {
-        state.fails.fail(ip);
+        rate_fail(state, ip, socket_ip);
         return Err(Error::Unauthorized);
     }
-    let actor = if hit.token.kind != "api" {
+    let session = hit.token.kind != "api";
+    let actor = if session {
         let mask = if hit.account.is_owner() { Mask::all() } else { Mask::from_user(&hit.account) };
-        Actor { bypass: hit.account.is_owner(), manage: hit.account.is_owner(), mask, user: hit.account }
+        Actor { bypass: hit.account.is_owner(), manage: hit.account.is_owner(), session: true, mask, user: hit.account }
     } else if hit.token.scope == "owner" {
         if !hit.account.is_owner() {
-            state.fails.fail(ip);
+            rate_fail(state, ip, socket_ip);
             return Err(Error::Unauthorized);
         }
-        Actor { bypass: false, manage: true, mask: Mask::from_token(&hit.token), user: hit.account }
+        Actor { bypass: false, manage: true, session: false, mask: Mask::from_token(&hit.token), user: hit.account }
     } else {
         let Some(mut act) = hit.act_as else {
-            state.fails.fail(ip);
+            rate_fail(state, ip, socket_ip);
             return Err(Error::Unauthorized);
         };
         if act.disabled || act.is_owner() {
-            state.fails.fail(ip);
+            rate_fail(state, ip, socket_ip);
             return Err(Error::Unauthorized);
         }
         let mask = Mask::from_token(&hit.token).and(Mask::from_user(&act));
         apply_mask(&mut act, mask);
-        Actor { bypass: false, manage: false, mask, user: act }
+        Actor { bypass: false, manage: false, session: false, mask, user: act }
     };
     Ok(actor)
 }
@@ -598,14 +644,41 @@ fn request_stream_base(state: &ApiState, head: &Head, socket_ip: &str) -> String
 }
 
 fn public_station(state: &ApiState, slug: &str, head: &Head, socket_ip: &str) -> Result<(u16, Value), Error> {
+    if !valid_slug(slug) {
+        return Err(Error::NotFound);
+    }
     let station = state.store.station_by_slug(slug)?.ok_or(Error::NotFound)?;
+    let radio = station.radio_enabled;
     let mounts = state.store.list_mounts(Some(&station.id))?;
     let live = state.engine.status();
+    let origin = request_stream_base(state, head, socket_ip);
     let mut out = Vec::new();
-    for m in mounts {
+    let mut qualities = Vec::new();
+    let mut now = json!({});
+    let mut cover = false;
+    for m in &mounts {
         let st = live.iter().find(|s| s.path == m.path);
-        let origin = request_stream_base(state, head, socket_ip);
+        if now.get("title").is_none() {
+            if let Some(st) = st {
+                now = json!({"title": st.now.title, "artist": st.now.artist, "source": st.now.source, "elapsed_ms": st.now.elapsed_ms, "duration_ms": st.now.duration_ms, "media_id": st.now.media_id});
+                cover = radio && playing_cover(state, &station.id, &st.now.media_id).is_some();
+            }
+        }
+        if !radio {
+            continue;
+        }
         let base = format!("{}/{}", origin.trim_end_matches('/'), m.path.trim_start_matches('/'));
+        qualities.push(json!({
+            "path": m.path, "bitrate": m.bitrate, "kbps": m.bitrate / 1000, "primary": true,
+            "hls_url": format!("{base}/index.m3u8"), "icecast_url": base,
+        }));
+        for q in state.store.list_qualities(&m.id)? {
+            let qbase = format!("{}/{}", origin.trim_end_matches('/'), q.path.trim_start_matches('/'));
+            qualities.push(json!({
+                "path": q.path, "bitrate": q.bitrate, "kbps": q.bitrate / 1000, "primary": false,
+                "hls_url": format!("{qbase}/index.m3u8"), "icecast_url": qbase,
+            }));
+        }
         out.push(json!({
             "path": m.path,
             "hls_url": format!("{base}/index.m3u8"),
@@ -618,8 +691,25 @@ fn public_station(state: &ApiState, slug: &str, head: &Head, socket_ip: &str) ->
     }
     Ok((200, json!({
         "id": station.id, "name": station.name, "slug": station.slug,
-        "description": station.description, "genre": station.genre, "mounts": out,
+        "description": station.description, "genre": station.genre,
+        "radio": radio, "cover": cover, "now": now, "qualities": qualities, "mounts": out,
     })))
+}
+
+fn playing_cover(state: &ApiState, station_id: &str, media_id: &str) -> Option<media::Cover> {
+    if !media::valid_id(media_id) {
+        return None;
+    }
+    let row = state.store.media(media_id).ok().flatten()?;
+    if row.station_id != station_id {
+        return None;
+    }
+    let path = media::media_path(&state.media_root, media_id).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    media::cover_bytes(&buf)
 }
 
 fn create_output(state: &ApiState, user: &store::User, body: &[u8]) -> Result<(u16, Value), Error> {
@@ -744,7 +834,7 @@ fn list_mounts(state: &ApiState, user: &store::User, head: &Head, socket_ip: &st
     }
     let live = state.engine.status();
     let base = request_stream_base(state, head, socket_ip);
-    let rows: Vec<_> = mounts.iter().map(|m| mount_json(m, live.iter().find(|s| s.id == m.id || s.path == m.path), &base)).collect();
+    let rows: Vec<_> = mounts.iter().map(|m| mount_json(state, m, live.iter().find(|s| s.id == m.id || s.path == m.path), &base)).collect();
     Ok((200, json!(rows)))
 }
 
@@ -831,7 +921,7 @@ fn create_mount(state: &ApiState, user: &Actor, body: &[u8]) -> Result<(u16, Val
     if !mount.relay_url.is_empty() {
         state.store.audit(actor, "relay_set", &format!("{} {}", mount.path, mount.relay_url))?;
     }
-    Ok((201, mount_json(&mount, None, &state.stream_public_url)))
+    Ok((201, mount_json(state, &mount, None, &state.stream_public_url)))
 }
 
 fn update_mount(state: &ApiState, user: &Actor, id: &str, body: &[u8]) -> Result<(u16, Value), Error> {
@@ -912,7 +1002,7 @@ fn update_mount(state: &ApiState, user: &Actor, id: &str, body: &[u8]) -> Result
     if old_relay != mount.relay_url {
         state.store.audit(actor, "relay_set", &format!("{} {}", mount.path, mount.relay_url))?;
     }
-    Ok((200, mount_json(&mount, None, &state.stream_public_url)))
+    Ok((200, mount_json(state, &mount, None, &state.stream_public_url)))
 }
 
 fn normalize_relay(state: &ApiState, raw: &str) -> Result<String, Error> {
@@ -1100,6 +1190,84 @@ fn upload(state: &ApiState, user: &store::User, head: &Head, body: &[u8]) -> Res
     Ok((201, media_json(&row)))
 }
 
+fn source_jobs(state: &ApiState, actor: &Actor) -> Result<(u16, Value), Error> {
+    let settings = crate::sources::load_settings(&state.store)?;
+    let found = state.sources.ytdlp_found(&settings.ytdlp_path);
+    Ok((200, json!({"ytdlp_found": found, "jobs": state.sources.list_for(&actor.user.id)})))
+}
+
+fn source_job(state: &ApiState, actor: &Actor, id: &str) -> Result<(u16, Value), Error> {
+    state.sources.get_for(&actor.user.id, id).map(|job| (200, job)).ok_or(Error::NotFound)
+}
+
+fn source_begin(state: &ApiState, actor: &Actor, body: &[u8]) -> Result<(u16, Value), Error> {
+    #[derive(Deserialize)]
+    struct Req {
+        station_id: String,
+        #[serde(default)] url: String,
+        #[serde(default)] urls: String,
+        #[serde(default)] playlist_id: String,
+        #[serde(default)] playlist_name: String,
+    }
+    let req: Req = parse_json(body)?;
+    let station = see_station(state, &actor.user, &req.station_id)?;
+    let text = if !req.urls.trim().is_empty() { req.urls } else { req.url };
+    let urls = crate::sources::parse_import_urls(&text)?;
+    let playlist_id = req.playlist_id.trim().to_string();
+    let mut playlist_name = req.playlist_name.trim().to_string();
+    let can_playlist = actor.bypass || actor.mask.playlists;
+    if !playlist_id.is_empty() && !playlist_name.is_empty() {
+        return Err(Error::Invalid("pick one playlist".into()));
+    }
+    if !playlist_id.is_empty() {
+        if !can_playlist {
+            return Err(Error::Forbidden("playlist permission is off".into()));
+        }
+        let playlist = state.store.playlist(&playlist_id)?.ok_or(Error::NotFound)?;
+        if playlist.station_id != station.id {
+            return Err(Error::Forbidden("not your playlist".into()));
+        }
+        playlist_name = playlist.name;
+    } else if !playlist_name.is_empty() {
+        if !can_playlist {
+            return Err(Error::Forbidden("playlist permission is off".into()));
+        }
+        cap_room(state, &station.user_id, "playlists", 1)?;
+        playlist_name = playlist_name.chars().take(80).collect();
+    }
+    let job = state.sources.begin(crate::sources::Begin {
+        store: Arc::clone(&state.store),
+        media_root: state.media_root.clone(),
+        max_upload: state.max_upload,
+        actor_id: actor.user.id.clone(),
+        actor_name: actor.user.username.clone(),
+        station_id: station.id,
+        station_user: station.user_id,
+        can_playlist,
+        urls,
+        playlist_id,
+        playlist_name,
+    })?;
+    Ok((202, job))
+}
+
+fn source_settings_get(state: &ApiState) -> Result<(u16, Value), Error> {
+    let settings = crate::sources::load_settings(&state.store)?;
+    let found = state.sources.ytdlp_found(&settings.ytdlp_path);
+    Ok((200, settings.public_json(found)))
+}
+
+fn source_settings_set(state: &ApiState, actor: &Actor, body: &[u8]) -> Result<(u16, Value), Error> {
+    let value = parse_json_value(body)?;
+    let (mut public, detail) = crate::sources::update_settings(&state.store, &value)?;
+    state.store.audit(&actor.user.username, "sources_settings", &detail)?;
+    let settings = crate::sources::load_settings(&state.store)?;
+    if let Some(obj) = public.as_object_mut() {
+        obj.insert("ytdlp_found".into(), json!(state.sources.ytdlp_found(&settings.ytdlp_path)));
+    }
+    Ok((200, public))
+}
+
 fn import_media(state: &ApiState, user: &store::User, body: &[u8]) -> Result<(u16, Value), Error> {
     #[derive(Deserialize)]
     struct Req { station_id: String, path: String }
@@ -1109,7 +1277,7 @@ fn import_media(state: &ApiState, user: &store::User, body: &[u8]) -> Result<(u1
         return Err(Error::Invalid("folder path required".into()));
     }
     see_station(state, user, &req.station_id)?;
-    let report = media::import_folder(&state.store, &state.media_root, &req.station_id, Path::new(path), state.max_upload, &user.username)?;
+    let report = media::import_folder(&state.store, &state.media_root, &req.station_id, Path::new(path), state.max_upload, &state.data_dir, &user.username)?;
     Ok((200, json!({"imported": report.imported, "skipped": report.skipped, "failed": report.failed})))
 }
 
@@ -1348,6 +1516,7 @@ fn user_json(user: &store::User, usage: &store::Usage) -> Value {
             "max_bots": user.max_bots,
             "max_recordings": user.max_recordings,
             "max_recording_bytes": user.max_recording_bytes,
+            "max_bandwidth_bps": user.max_bandwidth_bps,
         },
         "usage": {
             "stations": usage.stations,
@@ -1414,6 +1583,7 @@ fn update_user(state: &ApiState, actor: &Actor, id: &str, body: &[u8]) -> Result
         set_gates(state, &user.id, true)?;
     }
     state.store.audit("owner", "user_update", &user.username)?;
+    sync_account_caps(state)?;
     let fresh = state.store.user_by_id(&user.id)?.ok_or(Error::NotFound)?;
     let usage = state.store.usage(&fresh.id)?;
     Ok((200, user_json(&fresh, &usage)))
@@ -1508,6 +1678,7 @@ fn apply_grants(user: &mut store::User, body: &Value) -> Result<(), Error> {
         user.max_bots = take_cap(quotas, "max_bots", user.max_bots)?;
         user.max_recordings = take_cap(quotas, "max_recordings", user.max_recordings)?;
         user.max_recording_bytes = take_cap(quotas, "max_recording_bytes", user.max_recording_bytes)?;
+        user.max_bandwidth_bps = take_cap(quotas, "max_bandwidth_bps", user.max_bandwidth_bps)?;
     }
     if let Some(disabled) = body.get("disabled").and_then(|v| v.as_bool()) {
         user.disabled = disabled;
@@ -1733,8 +1904,11 @@ fn rotate_token(state: &ApiState, actor: &Actor, id: &str) -> Result<(u16, Value
     Ok((200, view))
 }
 
-fn rotate(state: &ApiState, head: &Head, ip: &str) -> Result<(u16, Value), Error> {
-    let actor = require_user(state, head, ip)?;
+fn rotate(state: &ApiState, head: &Head, ip: &str, socket_ip: &str) -> Result<(u16, Value), Error> {
+    let actor = require_user(state, head, ip, socket_ip)?;
+    if !actor.session {
+        return Err(deny(state, &actor, "an api token cannot replace a session"));
+    }
     state.store.revoke_session_tokens(&actor.user.id)?;
     let token = auth::new_token()?;
     state.store.create_token(&actor.user.id, "rotate", &auth::hash_token(&token))?;
@@ -2014,12 +2188,66 @@ fn recording_json(r: &store::Recording, mount_path: &str, live: Option<&crate::r
     })
 }
 
-fn download_recording(state: &ApiState, head: &Head, ip: &str, mount_id: &str, rid: &str) -> Result<HttpOut, Error> {
-    let actor = require_user(state, head, ip)?;
-    permit(state, &actor, Perm::Recordings)?;
+fn public_cover_slug(path: &str) -> Option<&str> {
+    let segs: Vec<&str> = path.split('?').next().unwrap_or(path).trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["api", "public", "stations", slug, "cover"] if valid_slug(slug) => Some(*slug),
+        _ => None,
+    }
+}
+
+fn public_cover(state: &ApiState, slug: &str, head: bool) -> Result<HttpOut, Error> {
+    let station = state.store.station_by_slug(slug)?.ok_or(Error::NotFound)?;
+    if !station.radio_enabled {
+        return Err(Error::NotFound);
+    }
+    let live = state.engine.status();
+    let mounts = state.store.list_mounts(Some(&station.id))?;
+    for mount in mounts {
+        let Some(row) = live.iter().find(|s| s.path == mount.path) else { continue };
+        if let Some(cover) = playing_cover(state, &station.id, &row.now.media_id) {
+            return Ok(HttpOut {
+                code: 200,
+                content_type: cover.mime,
+                body: if head { Vec::new() } else { cover.bytes },
+                disposition: String::new(),
+                cors_public: true,
+            });
+        }
+    }
+    Err(Error::NotFound)
+}
+
+fn backup_download_name(path: &str) -> Option<&str> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["api", "backups", name] if crate::backup::valid_name(name) => Some(*name),
+        _ => None,
+    }
+}
+
+fn download_backup(state: &ApiState, head: &Head, ip: &str, socket_ip: &str, name: &str) -> Result<HttpOut, Error> {
+    if !state.allow_admin {
+        return Err(Error::NotFound);
+    }
+    let actor = require_user(state, head, ip, socket_ip)?;
+    owner_only(state, &actor)?;
+    let body = crate::backup::read_archive(&state.data_dir, name)?;
+    Ok(HttpOut {
+        code: 200,
+        content_type: "application/x-tar".into(),
+        body,
+        disposition: format!("attachment; filename=\"{}\"", header_safe(name)),
+        cors_public: false,
+    })
+}
+
+fn download_recording(state: &ApiState, head: &Head, ip: &str, socket_ip: &str, mount_id: &str, rid: &str) -> Result<HttpOut, Error> {
     if !state.allow_admin || !media::valid_id(mount_id) || !media::valid_id(rid) {
         return Err(Error::NotFound);
     }
+    let actor = require_user(state, head, ip, socket_ip)?;
+    permit(state, &actor, Perm::Recordings)?;
     let mount = see_mount(state, &actor, mount_id)?;
     let rec = state.store.recording(rid)?.ok_or(Error::NotFound)?;
     if rec.mount_id != mount.id {
@@ -2033,6 +2261,7 @@ fn download_recording(state: &ApiState, head: &Head, ip: &str, mount_id: &str, r
         content_type: crate::record::stream_mime(&rec.format).into(),
         body,
         disposition: format!("attachment; filename=\"{}\"", header_safe(&name)),
+        cors_public: false,
     })
 }
 
@@ -2042,6 +2271,99 @@ fn recording_download_ids(path: &str) -> Option<(&str, &str)> {
         ["api", "mounts", id, "recordings", rid] => Some((*id, *rid)),
         _ => None,
     }
+}
+
+fn list_backups(state: &ApiState) -> Result<(u16, Value), Error> {
+    let rows = crate::backup::list(&state.data_dir)?;
+    let backups: Vec<_> = rows.iter().map(|row| json!({"name": row.name, "bytes": row.bytes, "created_at": row.created_at})).collect();
+    Ok((200, json!({"backups": backups})))
+}
+
+fn create_backup(state: &ApiState, actor: &Actor) -> Result<(u16, Value), Error> {
+    let info = crate::backup::create(&state.store, &state.data_dir)?;
+    state.store.audit(&actor.username, "backup", &info.name)?;
+    Ok((201, json!({"name": info.name, "bytes": info.bytes, "created_at": info.created_at})))
+}
+
+fn restore_backup(state: &ApiState, actor: &Actor, name: &str) -> Result<(u16, Value), Error> {
+    if !crate::backup::valid_name(name) {
+        return Err(Error::NotFound);
+    }
+    crate::backup::restore(&state.store, &state.data_dir, name)?;
+    state.engine.drop_all_mounts();
+    sync_all(state)?;
+    let _ = state.store.audit(&actor.username, "restore", name);
+    Ok((200, json!({"ok": true, "name": name})))
+}
+
+fn save_webhook(state: &ApiState, actor: &Actor, body: &[u8]) -> Result<(u16, Value), Error> {
+    let body = parse_json_value(body)?;
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let secret = body.get("secret").and_then(|v| v.as_str());
+    let allow = body.get("allow_private").and_then(|v| v.as_bool());
+    let view = crate::webhook::save(&state.store, url, secret, allow)?;
+    state.store.audit(&actor.username, "webhook", if url.trim().is_empty() { "off" } else { "on" })?;
+    Ok((200, view))
+}
+
+fn add_quality(state: &ApiState, actor: &Actor, mount_id: &str, body: &[u8]) -> Result<(u16, Value), Error> {
+    let mount = state.store.mount(mount_id)?.ok_or(Error::NotFound)?;
+    let body = parse_json_value(body)?;
+    let bitrate = body.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(64_000);
+    if !(32_000..=320_000).contains(&bitrate) {
+        return Err(Error::Invalid("bitrate must be 32000 to 320000".into()));
+    }
+    let mut path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        path = format!("{}-{}", mount.path.trim_end_matches('/'), bitrate / 1000);
+    }
+    if !valid_mount(&path) || path == mount.path {
+        return Err(Error::Invalid("quality path was rejected".into()));
+    }
+    if path_taken(state, &path)? {
+        return Err(Error::Invalid("that path is already in use".into()));
+    }
+    let encoder = body.get("encoder").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if encoder.len() > 32 || encoder.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        return Err(Error::Invalid("encoder was rejected".into()));
+    }
+    let row = store::Quality {
+        id: auth::new_id(),
+        mount_id: mount.id.clone(),
+        path: path.clone(),
+        bitrate,
+        encoder,
+        created_at: epoch_ms() as i64,
+    };
+    state.store.create_quality(&row)?;
+    sync_mount(state, &mount)?;
+    state.store.audit(&actor.username, "quality_add", &path)?;
+    let live = state.engine.status();
+    Ok((201, mount_json(state, &mount, live.iter().find(|s| s.id == mount.id || s.path == mount.path), &state.stream_public_url)))
+}
+
+fn remove_quality(state: &ApiState, actor: &Actor, mount_id: &str, qid: &str) -> Result<(u16, Value), Error> {
+    let mount = state.store.mount(mount_id)?.ok_or(Error::NotFound)?;
+    let row = state.store.quality(qid)?.ok_or(Error::NotFound)?;
+    if row.mount_id != mount.id {
+        return Err(Error::NotFound);
+    }
+    state.store.delete_quality(&row.id)?;
+    sync_mount(state, &mount)?;
+    state.store.audit(&actor.username, "quality_delete", &row.path)?;
+    Ok((200, json!({"ok": true})))
+}
+
+fn path_taken(state: &ApiState, path: &str) -> Result<bool, Error> {
+    for mount in state.store.list_mounts(None)? {
+        if mount.path == path {
+            return Ok(true);
+        }
+        if state.store.list_qualities(&mount.id)?.iter().any(|q| q.path == path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn sync_mount(state: &ApiState, mount: &Mount) -> Result<(), Error> {
@@ -2074,6 +2396,8 @@ fn sync_mount(state: &ApiState, mount: &Mount) -> Result<(), Error> {
         encoder: if mount.encoder.is_empty() { crate::encoder::default_encoder().into() } else { mount.encoder.clone() },
         relay_url: mount.relay_url.clone(),
     });
+    bind_mount_account(state, mount)?;
+    sync_qualities(state, mount)?;
     let _ = close_stale_recordings(state, mount);
     if mount.record && !state.engine.recording_live(&mount.path).is_some_and(|l| l.active) {
         if let Err(err) = begin_recording(state, mount, crate::record::clamp_max_ms(mount.record_max_ms.max(0) as u64), "navad") {
@@ -2104,6 +2428,52 @@ pub fn sync_all(state: &ApiState) -> Result<(), Error> {
             set_gates(state, &user.id, false)?;
         }
     }
+    sync_account_caps(state)?;
+    Ok(())
+}
+
+fn bind_mount_account(state: &ApiState, mount: &Mount) -> Result<(), Error> {
+    let Some(station) = state.store.station(&mount.station_id)? else { return Ok(()) };
+    state.engine.set_mount_account(&mount.path, &station.user_id);
+    if let Some(user) = state.store.user_by_id(&station.user_id)? {
+        let cap = if user.is_owner() { None } else { user.max_bandwidth_bps.and_then(|n| u64::try_from(n).ok()) };
+        state.engine.set_user_cap(&user.id, cap, user.is_owner());
+    }
+    Ok(())
+}
+
+fn sync_account_caps(state: &ApiState) -> Result<(), Error> {
+    for user in state.store.list_users()? {
+        let cap = if user.is_owner() { None } else { user.max_bandwidth_bps.and_then(|n| u64::try_from(n).ok()) };
+        state.engine.set_user_cap(&user.id, cap, user.is_owner());
+    }
+    for mount in state.store.list_mounts(None)? {
+        if let Some(station) = state.store.station(&mount.station_id)? {
+            state.engine.set_mount_account(&mount.path, &station.user_id);
+        }
+    }
+    Ok(())
+}
+
+fn sync_qualities(state: &ApiState, mount: &Mount) -> Result<(), Error> {
+    let rows = state.store.list_qualities(&mount.id)?;
+    let mut keep = std::collections::HashSet::new();
+    for row in rows {
+        keep.insert(row.path.clone());
+        let encoder = if row.encoder.is_empty() {
+            if mount.encoder.is_empty() { crate::encoder::default_encoder().into() } else { mount.encoder.clone() }
+        } else {
+            row.encoder
+        };
+        state.engine.upsert_quality(crate::engine::QualitySpec {
+            id: row.id,
+            mount_id: row.mount_id,
+            path: row.path,
+            bitrate: row.bitrate.clamp(32_000, 320_000) as u32,
+            encoder,
+        });
+    }
+    state.engine.retain_qualities(&mount.id, &keep);
     Ok(())
 }
 
@@ -2166,7 +2536,7 @@ fn station_json(s: &Station) -> Value {
     json!({"id": s.id, "name": s.name, "slug": s.slug, "description": s.description, "genre": s.genre, "radio": s.radio_enabled})
 }
 
-fn mount_json(m: &Mount, live: Option<&crate::engine::MountStatus>, base: &str) -> Value {
+fn mount_json(state: &ApiState, m: &Mount, live: Option<&crate::engine::MountStatus>, base: &str) -> Value {
     let urls = public_mount_urls(base, &m.path);
     let mut value = json!({
         "id": m.id, "station_id": m.station_id, "path": m.path, "source_user": m.source_user,
@@ -2209,6 +2579,19 @@ fn mount_json(m: &Mount, live: Option<&crate::engine::MountStatus>, base: &str) 
     obj.insert("recording_id".into(), json!(live.map(|s| s.recording_id.clone()).unwrap_or_default()));
     obj.insert("recording_bytes".into(), json!(live.map(|s| s.recording_bytes).unwrap_or(0)));
     obj.insert("recording_ms".into(), json!(live.map(|s| s.recording_ms).unwrap_or(0)));
+    let mut qualities = vec![json!({
+        "id": m.id, "path": m.path, "bitrate": m.bitrate, "primary": true, "failed": false,
+        "encoder": if m.encoder.is_empty() { "ffmpeg" } else { m.encoder.as_str() },
+    })];
+    if let Ok(rows) = state.store.list_qualities(&m.id) {
+        for row in rows {
+            qualities.push(json!({
+                "id": row.id, "path": row.path, "bitrate": row.bitrate, "primary": false,
+                "failed": state.engine.quality_failed(&row.path), "encoder": row.encoder,
+            }));
+        }
+    }
+    obj.insert("qualities".into(), Value::Array(qualities));
     value
 }
 
@@ -2338,8 +2721,13 @@ fn valid_slug(s: &str) -> bool {
 }
 
 fn valid_mount(s: &str) -> bool {
-    s.starts_with('/') && s.len() > 1 && s.len() <= 64 && !s.contains("..") && !s.contains("//")
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/' || c == b'_' || c == b'-')
+    if !(s.starts_with('/') && s.len() > 1 && s.len() <= 64 && !s.contains("..") && !s.contains("//")
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/' || c == b'_' || c == b'-'))
+    {
+        return false;
+    }
+    let first = s.trim_matches('/').split('/').next().unwrap_or("").to_ascii_lowercase();
+    !matches!(first.as_str(), "api" | "admin" | "recordings" | "media")
 }
 
 fn valid_user(s: &str) -> bool {
@@ -2430,6 +2818,7 @@ pub fn state_from_config(cfg: &Config, store: Arc<Store>, engine: Arc<Engine>, a
     ApiState {
         store,
         engine,
+        data_dir: PathBuf::from(&cfg.data_dir),
         media_root: PathBuf::from(&cfg.data_dir).join("media"),
         max_upload: cfg.max_upload_bytes,
         stream_public_url: cfg.stream_public_url.clone(),
@@ -2439,27 +2828,36 @@ pub fn state_from_config(cfg: &Config, store: Arc<Store>, engine: Arc<Engine>, a
         fails: FailWindow::new(8, Duration::from_secs(60)),
         recordings_root: PathBuf::from(&cfg.data_dir).join("recordings"),
         teamspeak,
+        sources: crate::sources::Hub::shared(),
     }
 }
 
 /// Dashboard files are served as bytes. `/api` is JSON, except an authenticated recording download.
 pub fn serve_static_or_api(state: &ApiState, head: &Head, body: &[u8], ip: &str, socket_ip: &str) -> Result<HttpOut, Error> {
     let path = head.path.as_str();
+    if head.method == "GET" || head.method == "HEAD" {
+        if let Some(slug) = public_cover_slug(path) {
+            return public_cover(state, slug, head.method == "HEAD");
+        }
+    }
     if head.method == "GET" {
+        if let Some(name) = backup_download_name(path) {
+            return download_backup(state, head, ip, socket_ip, name);
+        }
         if let Some((mount_id, rid)) = recording_download_ids(path) {
-            return download_recording(state, head, ip, mount_id, rid);
+            return download_recording(state, head, ip, socket_ip, mount_id, rid);
         }
     }
     if !path.starts_with("/api") {
-        if head.method != "GET" && head.method != "HEAD" {
+        if !state.allow_admin || (head.method != "GET" && head.method != "HEAD") {
             return Err(Error::NotFound);
         }
         let (bytes, mime) = static_file(path).ok_or(Error::NotFound)?;
-        return Ok(HttpOut { code: 200, content_type: mime.to_string(), body: if head.method == "HEAD" { Vec::new() } else { bytes.to_vec() }, disposition: String::new() });
+        return Ok(HttpOut { code: 200, content_type: mime.to_string(), body: if head.method == "HEAD" { Vec::new() } else { bytes.to_vec() }, disposition: String::new(), cors_public: false });
     }
     let (code, value) = dispatch(state, head, body, ip, socket_ip)?;
     let bytes = if code == 204 { Vec::new() } else { serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()) };
-    Ok(HttpOut { code, content_type: "application/json".into(), body: bytes, disposition: String::new() })
+    Ok(HttpOut { code, content_type: "application/json".into(), body: bytes, disposition: String::new(), cors_public: path.starts_with("/api/public") })
 }
 
 pub struct HttpOut {
@@ -2467,6 +2865,7 @@ pub struct HttpOut {
     pub content_type: String,
     pub body: Vec<u8>,
     pub disposition: String,
+    pub cors_public: bool,
 }
 
 pub fn epoch_ms() -> u64 {
@@ -2484,6 +2883,10 @@ mod tests {
     use std::io::Write;
 
     fn boot(max_upload: u64) -> (ApiHandle, Arc<Store>, String, PathBuf) {
+        boot_admin(max_upload, true)
+    }
+
+    fn boot_admin(max_upload: u64, allow_admin: bool) -> (ApiHandle, Arc<Store>, String, PathBuf) {
         let dir = std::env::temp_dir().join(format!("radio-api-{}-{}", std::process::id(), max_upload));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("media")).unwrap();
@@ -2501,15 +2904,17 @@ mod tests {
         let state = Arc::new(ApiState {
             store: Arc::clone(&store),
             engine,
+            data_dir: dir.clone(),
             media_root: dir.join("media"),
             max_upload,
             stream_public_url: "http://127.0.0.1:8000".into(),
             http_public_url: "http://127.0.0.1:8088".into(),
-            allow_admin: true,
+            allow_admin,
             trusted: Trusted::parse(&["127.0.0.1".into()]),
             fails: FailWindow::new(8, Duration::from_secs(60)),
             recordings_root: recordings,
             teamspeak,
+        sources: crate::sources::Hub::shared(),
         });
         let handle = spawn("127.0.0.1:0", state).unwrap();
         (handle, store, token, dir)
@@ -2550,7 +2955,14 @@ mod tests {
 
         let (code, body) = call(addr, "GET / HTTP/1.0\r\n\r\n", b"");
         assert_eq!(code, 200);
-        assert!(String::from_utf8_lossy(&body).contains("id=\"root\"") || String::from_utf8_lossy(&body).contains("id=\\\"root\\\"") || body.windows(8).any(|w| w == b"id=\"root\""));
+        let page = String::from_utf8_lossy(&body);
+        assert!(page.contains("id=\"root\"") || page.contains("id=\\\"root\\\"") || body.windows(8).any(|w| w == b"id=\"root\""));
+        let lower = page.to_ascii_lowercase();
+        assert!(lower.contains("x-frame-options: deny"));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("content-security-policy:"));
+        assert!(!lower.contains("access-control-allow-origin"));
+        assert!(!lower.contains("access-control-allow-credentials"));
 
         let station_body = br#"{"name":"Night","slug":"night","genre":"jazz"}"#;
         let req = format!("POST /api/stations HTTP/1.0\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", station_body.len());
@@ -2704,6 +3116,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside, folder.join("via")).unwrap();
 
         let escaped = folder.join("..").join("outside");
+        let outside_root = std::env::temp_dir().join(format!("navacast-api-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_root);
+        std::fs::create_dir_all(&outside_root).unwrap();
+        std::fs::write(outside_root.join("secret.mp3"), b"ID3\x04\x00\x00\x00\x00\x00\x00OUTSIDE!!").unwrap();
+        let payload = serde_json::json!({"station_id": sid, "path": outside_root}).to_string();
+        let req = format!("POST /api/media/import HTTP/1.0\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", payload.len());
+        let (code, body) = call(addr, &req, payload.as_bytes());
+        assert_eq!(code, 400, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("data directory"));
+        let _ = std::fs::remove_dir_all(&outside_root);
+
         let payload = serde_json::json!({"station_id": sid, "path": escaped}).to_string();
         let req = format!("POST /api/media/import HTTP/1.0\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", payload.len());
         let (code, body) = call(addr, &req, payload.as_bytes());
@@ -2724,6 +3147,77 @@ mod tests {
         assert!(names.contains(&"tune.mp3".to_string()));
         assert!(!names.iter().any(|n| n == "secret.mp3"));
         assert!(store.list_audit(20).unwrap().iter().any(|a| a.action == "import" && a.detail.contains("imported=2")));
+    }
+
+    #[test]
+    fn source_import_rejects_other_urls_and_hides_the_proxy() {
+        let (handle, _store, token, dir) = boot(616161);
+        let addr = handle.addr;
+        let secret = "s3cret-pass-source";
+        let cookies = dir.join("owner-cookies.txt");
+        std::fs::write(&cookies, b".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsecret-cookie-value\n").unwrap();
+        let settings = serde_json::json!({
+            "ytdlp_path": "yt-dlp",
+            "cookies_file": cookies,
+            "cookies_browser": "brave",
+            "proxy": {"mode": "http", "host": "proxy.example", "port": 8888, "username": "alice", "password": secret}
+        }).to_string();
+        let (code, body) = authed(addr, &token, "PATCH", "/api/settings/sources", &settings);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let saved = String::from_utf8_lossy(&body_of(&body)).to_string();
+        assert!(!saved.contains(secret));
+        assert!(saved.contains("\"password_set\":true"));
+        assert!(saved.contains("\"cookies_file_set\":true"));
+        assert!(saved.contains("\"cookies_browser\":\"brave\""));
+        assert!(!saved.contains("secret-cookie-value"));
+        assert!(!saved.contains("owner-cookies"));
+        assert!(!saved.contains("SID"));
+
+        let (code, body) = authed(addr, &token, "GET", "/api/health", "");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let health = String::from_utf8_lossy(&body_of(&body)).to_string();
+        assert!(!health.contains(secret));
+        assert!(!health.contains("proxy.example"));
+        assert!(!health.contains("secret-cookie-value"));
+        assert!(!health.contains("owner-cookies"));
+
+        let (code, body) = authed(addr, &token, "GET", "/api/live", "");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let live = String::from_utf8_lossy(&body_of(&body)).to_string();
+        assert!(!live.contains(secret));
+        assert!(!live.contains("proxy.example"));
+        assert!(!live.contains("secret-cookie-value"));
+        assert!(!live.contains("owner-cookies"));
+
+        let sb = br#"{"name":"Night","slug":"night"}"#;
+        let req = format!("POST /api/stations HTTP/1.0\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", sb.len());
+        let (code, body) = call(addr, &req, sb);
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let sid = serde_json::from_slice::<Value>(&body_of(&body)).unwrap()["id"].as_str().unwrap().to_string();
+        let payload = format!(r#"{{"station_id":"{sid}","url":"file:///tmp/secret.mp3"}}"#);
+        let (code, body) = authed(addr, &token, "POST", "/api/media/sources", &payload);
+        assert_eq!(code, 400, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body_of(&body)).contains("file URLs are not allowed"));
+        let (code, jobs) = authed(addr, &token, "GET", "/api/media/sources", "");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&jobs));
+        assert!(serde_json::from_slice::<Value>(&body_of(&jobs)).unwrap()["jobs"].as_array().unwrap().is_empty());
+
+        let ada = r#"{"username":"ada","password":"password123","permissions":{"library":false,"stations":true}}"#;
+        let (code, body) = authed(addr, &token, "POST", "/api/users", ada);
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let login = br#"{"username":"ada","password":"password123"}"#;
+        let req = format!("POST /api/login HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", login.len());
+        let (code, body) = call(addr, &req, login);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let ada_token = serde_json::from_slice::<Value>(&body_of(&body)).unwrap()["token"].as_str().unwrap().to_string();
+        let (code, body) = authed(addr, &ada_token, "GET", "/api/settings/sources", "");
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&body));
+        let denied = String::from_utf8_lossy(&body_of(&body)).to_string();
+        assert!(!denied.contains(secret));
+        assert!(!denied.contains("secret-cookie-value"));
+        assert!(!denied.contains("owner-cookies"));
+        let (code, _) = authed(addr, &ada_token, "POST", "/api/media/sources", &payload);
+        assert_eq!(code, 403);
     }
 
     #[test]
@@ -3284,6 +3778,113 @@ mod tests {
         assert!(audits.iter().any(|a| a.action == "token_revoke"));
         assert!(audits.iter().any(|a| a.action == "denied"));
         assert!(audits.iter().all(|a| a.detail.len() < 80), "audit detail looks like a secret");
+    }
+
+    #[test]
+    fn login_answers_do_not_say_which_half_failed() {
+        let (handle, _store, _token, _dir) = boot(97);
+        let addr = handle.addr;
+        let unknown = br#"{"username":"nobody","password":"password123"}"#;
+        let wrong = br#"{"username":"admin","password":"nope"}"#;
+        let req = |body: &[u8]| format!("POST /api/login HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        let (code_a, body_a) = call(addr, &req(unknown), unknown);
+        let (code_b, body_b) = call(addr, &req(wrong), wrong);
+        assert_eq!(code_a, 401);
+        assert_eq!(code_b, 401);
+        let json_a = body_of(&body_a);
+        let json_b = body_of(&body_b);
+        assert_eq!(json_a, json_b);
+        let text = String::from_utf8_lossy(&json_a).to_ascii_lowercase();
+        assert!(!text.contains("password"));
+        assert!(!text.contains("nobody"));
+        assert!(!text.contains("unknown"));
+        assert!(!text.contains("disabled"));
+    }
+
+    #[test]
+    fn forwarded_for_cannot_reset_the_login_limit() {
+        let (handle, _store, _token, _dir) = boot(98);
+        let addr = handle.addr;
+        let bad = br#"{"username":"admin","password":"nope"}"#;
+        for i in 0..8 {
+            let req = format!(
+                "POST /api/login HTTP/1.0\r\nX-Forwarded-For: 203.0.113.{i}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                bad.len()
+            );
+            let (code, _) = call(addr, &req, bad);
+            assert_eq!(code, 401, "attempt {i}");
+        }
+        let req = format!(
+            "POST /api/login HTTP/1.0\r\nX-Forwarded-For: 198.51.100.9\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            bad.len()
+        );
+        let (code, _) = call(addr, &req, bad);
+        assert_eq!(code, 429);
+    }
+
+    #[test]
+    fn api_token_cannot_mint_a_wider_session() {
+        let (handle, _store, token, _dir) = boot(99);
+        let addr = handle.addr;
+        let (code, body) = authed(addr, &token, "POST", "/api/tokens", r#"{"name":"narrow","scope":"owner","permissions":{"stations":true}}"#);
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let narrow = serde_json::from_slice::<Value>(&body_of(&body)).unwrap()["token"].as_str().unwrap().to_string();
+        let (code, body) = authed(addr, &narrow, "POST", "/api/tokens/rotate", "");
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&body));
+        assert!(serde_json::from_slice::<Value>(&body_of(&body)).unwrap().get("token").is_none());
+        let (code, _) = authed(addr, &narrow, "GET", "/api/stations", "");
+        assert_eq!(code, 200);
+        let (code, _) = authed(addr, &narrow, "POST", "/api/mounts", "{}");
+        assert_eq!(code, 403);
+    }
+
+    #[test]
+    fn private_voice_hosts_need_an_explicit_allowance() {
+        let (handle, _store, token, _dir) = boot(101);
+        let addr = handle.addr;
+        for host in ["127.0.0.1", "10.1.2.3", "192.168.0.9", "169.254.169.254", "localhost", "2130706433", "[::1]"] {
+            let payload = format!(r#"{{"nickname":"Hole","host":"{host}","voice_port":9987,"server_password":"hidden-secret"}}"#);
+            let (code, body) = authed(addr, &token, "POST", "/api/bots", &payload);
+            assert!(code == 400 || code == 403, "{host} -> {code} {}", String::from_utf8_lossy(&body));
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("hidden-secret"), "{host}");
+            assert!(!text.contains("\"identity\""));
+        }
+        let (code, body) = authed(addr, &token, "POST", "/api/bots", r#"{"nickname":"Hole","host":"192.0.2.1","voice_port":9987}"#);
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("\"identity\""));
+        let (code, body) = authed(addr, &token, "POST", "/api/stations", r#"{"name":"Night","slug":"night"}"#);
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let sid = serde_json::from_slice::<Value>(&body_of(&body)).unwrap()["id"].as_str().unwrap().to_string();
+        let mount = format!(r#"{{"station_id":"{sid}","path":"/live","source_password":"secret","relay_url":"http://127.0.0.1/live"}}"#);
+        let (code, body) = authed(addr, &token, "POST", "/api/mounts", &mount);
+        assert!(code == 400, "{}", String::from_utf8_lossy(&body));
+        let mount = format!(r#"{{"station_id":"{sid}","path":"/live","source_password":"secret","relay_url":"http://10.1.2.3/live"}}"#);
+        let (code, _) = authed(addr, &token, "POST", "/api/mounts", &mount);
+        assert_eq!(code, 400);
+    }
+
+    #[test]
+    fn public_bind_serves_no_desk_and_no_recordings() {
+        let (handle, store, token, dir) = boot_admin(102, false);
+        let addr = handle.addr;
+        for path in ["/", "/index.html", "/api/stations", "/api/tokens", "/api/login", "/admin"] {
+            let (code, body) = call(addr, &format!("GET {path} HTTP/1.0\r\n\r\n"), b"");
+            assert!(code == 404 || code == 401, "{path} -> {code}");
+            let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            assert!(!text.contains("id=\"root\""), "{path}");
+            assert!(!text.contains("access-control-allow-credentials"));
+        }
+        let (code, body) = call(addr, "GET /api/mounts/aaaaaaaaaaaaaaaa/recordings/bbbbbbbbbbbbbbbb HTTP/1.0\r\nAuthorization: Bearer nv_nope\r\n\r\n", b"");
+        assert_eq!(code, 404, "{}", String::from_utf8_lossy(&body));
+        assert!(!String::from_utf8_lossy(&body).to_ascii_lowercase().contains("unauthorized"));
+        let (code, body) = call(addr, "GET /api/public/health HTTP/1.0\r\n\r\n", b"");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        assert!(lower.contains("access-control-allow-origin: *"));
+        assert!(!lower.contains("access-control-allow-credentials"));
+        let _ = (store, token, dir);
     }
 
     #[test]

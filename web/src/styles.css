@@ -739,6 +739,44 @@ button.track-main:hover:not(:disabled) { background: var(--paper); }
   .grid > button { justify-self: stretch; }
 }
 
+.source-form { display: grid; gap: 12px; align-items: start; }
+.source-form textarea { min-height: 8.5rem; width: 100%; }
+.source-progress h2 { margin-bottom: 6px; }
+.source-items .err { margin: 0; }
+.proxy-form { min-width: 0; }
+.proxy-form .check { margin-top: 12px; }
+
+@media (max-width: 360px) {
+  .proxy-form,
+  .source-form,
+  .source-progress {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .proxy-form .grid,
+  .source-form {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .proxy-form .field,
+  .source-form .field,
+  .proxy-form input,
+  .proxy-form select,
+  .proxy-form button,
+  .source-form input,
+  .source-form textarea,
+  .source-form button {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .source-items li {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .stage > section, .gate form, .listen-card { animation: enter 180ms ease; }
   button, .filebtn, a, .switch { transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease; }
@@ -761,6 +799,20 @@ button.track-main:hover:not(:disabled) { background: var(--paper); }
 @keyframes pulse {
   from { opacity: 0.25; }
   to { opacity: 1; }
+}
+
+.quality-picks, .backup-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.quality-picks button, .backup-row button, .listen-card button { min-height: 44px; }
+.quality-picks button.is-on { outline: 2px solid var(--ink); }
+.cover-photo { width: min(100%, 280px); aspect-ratio: 1; object-fit: cover; display: block; }
+.quality-box { margin-top: 16px; }
+
+@media (max-width: 360px) {
+  .listen-card { padding: 14px; }
+  .listen-card h1 { font-size: 1.7rem; }
+  .cover-art, .cover-photo { width: 100%; max-width: 100%; }
+  .quality-picks, .backup-row, .listen-card .row { width: 100%; }
+  .quality-picks button, .backup-row button, .listen-card button { width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

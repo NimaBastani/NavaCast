@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod daemon;
 pub mod encoder;
@@ -22,10 +23,13 @@ pub mod pcm;
 pub mod record;
 pub mod relay;
 pub mod schedule;
+pub mod sources;
 pub mod store;
 pub mod stream;
 pub mod teamspeak;
+pub mod toolpath;
 pub mod tscmd;
+pub mod webhook;
 
 pub use error::Error;
 

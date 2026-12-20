@@ -31,12 +31,24 @@ pub struct Config {
     pub fade_ms: u64,
     #[serde(default)]
     pub tz_offset_min: i32,
-    /// Allow a relay to pull loopback, link-local, or private addresses.
+    /// Kept so older configs still parse. It does not open every private address.
+    /// List the hosts in `relay_allow_hosts` instead.
     #[serde(default)]
     pub allow_private_relay: bool,
+    /// Hosts or addresses a relay or voice bot may dial when they are loopback,
+    /// link-local, or private. Empty means those ranges stay closed.
+    #[serde(default)]
+    pub relay_allow_hosts: Vec<String>,
     /// Cap on every recording file under data_dir, in bytes.
     #[serde(default = "default_recording_bytes")]
     pub max_recording_bytes: u64,
+    /// Listen backlog on the stream port. Raise nofile with it on a large host.
+    #[serde(default = "default_backlog")]
+    pub listen_backlog: u32,
+    /// Seconds a request may sit unfinished, and seconds a listener socket may
+    /// make no write progress, before that connection is dropped.
+    #[serde(default = "default_idle")]
+    pub idle_timeout_sec: u64,
 }
 
 fn default_data_dir() -> String { "data".into() }
@@ -50,6 +62,8 @@ fn default_max_ip() -> usize { 16 }
 fn default_metaint() -> usize { 16_000 }
 fn default_fade() -> u64 { 250 }
 fn default_recording_bytes() -> u64 { crate::record::DEFAULT_MAX_BYTES }
+fn default_backlog() -> u32 { 4096 }
+fn default_idle() -> u64 { 15 }
 
 impl Default for Config {
     fn default() -> Self {
@@ -68,7 +82,10 @@ impl Default for Config {
             fade_ms: default_fade(),
             tz_offset_min: 0,
             allow_private_relay: false,
+            relay_allow_hosts: Vec::new(),
             max_recording_bytes: default_recording_bytes(),
+            listen_backlog: default_backlog(),
+            idle_timeout_sec: default_idle(),
         }
     }
 }
@@ -105,6 +122,18 @@ impl Config {
         if cfg.max_recording_bytes == 0 {
             cfg.max_recording_bytes = default_recording_bytes();
         }
+        if cfg.listen_backlog < 128 {
+            cfg.listen_backlog = default_backlog();
+        }
+        if cfg.listen_backlog > 65535 {
+            cfg.listen_backlog = 65535;
+        }
+        if cfg.idle_timeout_sec == 0 {
+            cfg.idle_timeout_sec = default_idle();
+        }
+        if cfg.idle_timeout_sec > 120 {
+            cfg.idle_timeout_sec = 120;
+        }
         Ok(cfg)
     }
 
@@ -140,6 +169,9 @@ fn override_env(cfg: &mut Config) {
         let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         cfg.allow_private_relay = on;
     }
+    if let Ok(v) = std::env::var("NAVA_RELAY_ALLOW_HOSTS") {
+        cfg.relay_allow_hosts = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
     if let Ok(v) = std::env::var("NAVA_MAX_UPLOAD_BYTES") {
         if let Ok(n) = v.parse() {
             if n > 0 { cfg.max_upload_bytes = n; }
@@ -149,6 +181,31 @@ fn override_env(cfg: &mut Config) {
         if let Ok(n) = v.parse() {
             if n > 0 { cfg.max_recording_bytes = n; }
         }
+    }
+    if let Ok(v) = std::env::var("NAVA_LISTEN_BACKLOG") {
+        if let Ok(n) = v.parse::<u32>() {
+            if n >= 128 { cfg.listen_backlog = n.min(65535); }
+        }
+    }
+    if let Ok(v) = std::env::var("NAVA_IDLE_TIMEOUT_SEC") {
+        if let Ok(n) = v.parse::<u64>() {
+            if n > 0 { cfg.idle_timeout_sec = n.min(120); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_bind_defaults_to_loopback() {
+        let cfg = Config::default();
+        assert_eq!(cfg.http_listen, "127.0.0.1:8088");
+        assert_eq!(Config::normalize_listen(&cfg.http_listen), "127.0.0.1:8088");
+        assert_eq!(Config::normalize_listen(":8000"), "0.0.0.0:8000");
+        assert!(cfg.relay_allow_hosts.is_empty());
+        assert!(!cfg.allow_private_relay);
     }
 }
 

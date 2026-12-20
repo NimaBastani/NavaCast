@@ -5,6 +5,7 @@ import { translate } from "./i18n.js";
 import { StationOutputs, TeamSpeakPage } from "./teamspeak.jsx";
 import { AccountUsage, UsersPage } from "./users.jsx";
 import { TokensPage } from "./tokens.jsx";
+import { BackupsPage } from "./extras.jsx";
 
 const BITRATES = [64000, 96000, 128000, 160000, 192000, 256000, 320000];
 const SAMPLE_RATES = [22050, 32000, 44100, 48000];
@@ -16,6 +17,7 @@ const NAV = [
   { id: "teamspeak", href: "#/teamspeak", key: "teamspeak" },
   { id: "users", href: "#/users", key: "users" },
   { id: "tokens", href: "#/tokens", key: "tokens" },
+  { id: "backups", href: "#/backups", key: "backups" },
   { id: "library", href: "#/library", key: "library" },
   { id: "playlists", href: "#/playlists", key: "playlists" },
   { id: "schedules", href: "#/schedules", key: "schedule" },
@@ -352,7 +354,7 @@ export default function App() {
   if (!token) return <Login lang={lang} setLang={setLang} t={t} onLogin={signIn} />;
 
   const page = nav.parts[0] || "home";
-  const known = ["home", "stations", "teamspeak", "users", "tokens", "library", "playlists", "schedules", "health"];
+  const known = ["home", "stations", "teamspeak", "users", "tokens", "backups", "library", "playlists", "schedules", "health"];
   return (
     <Shell page={page} user={user} owner={owner} lang={lang} setLang={setLang} onSignOut={signOut} t={t}>
       {page === "stations" && nav.parts[1] ? <StationDetail key={nav.parts[1]} id={nav.parts[1]} token={token} t={t} /> : null}
@@ -360,7 +362,8 @@ export default function App() {
       {page === "teamspeak" ? <TeamSpeakPage token={token} t={t} botId={nav.parts[1] || ""} /> : null}
       {page === "users" ? <UsersPage token={token} t={t} userId={nav.parts[1] || ""} owner={owner} /> : null}
       {page === "tokens" ? <TokensPage token={token} t={t} owner={owner} /> : null}
-      {page === "library" ? <Library token={token} t={t} /> : null}
+      {page === "backups" ? <BackupsPage token={token} t={t} owner={owner} /> : null}
+      {page === "library" ? <Library token={token} t={t} owner={owner} /> : null}
       {page === "playlists" ? <Playlists token={token} t={t} /> : null}
       {page === "schedules" ? <Schedules token={token} t={t} /> : null}
       {page === "health" ? <Health token={token} t={t} /> : null}
@@ -373,8 +376,8 @@ export default function App() {
 function Shell({ page, user, owner, lang, setLang, onSignOut, t, children }) {
   const [menu, setMenu] = useState(false);
   const menuRef = useRef(null);
-  const items = NAV.filter((item) => (item.id !== "users" && item.id !== "tokens") || owner).map((item) => ({ ...item, label: t(item.key) }));
-  const menuHot = menu || page === "playlists" || page === "schedules" || page === "health" || page === "tokens" || (page === "users" && !owner);
+  const items = NAV.filter((item) => (item.id !== "users" && item.id !== "tokens" && item.id !== "backups") || owner).map((item) => ({ ...item, label: t(item.key) }));
+  const menuHot = menu || page === "playlists" || page === "schedules" || page === "health" || page === "tokens" || page === "backups" || (page === "users" && !owner);
 
   useEffect(() => { setMenu(false); }, [page]);
   useEffect(() => {
@@ -1746,8 +1749,45 @@ function MountControls({ mount, playlists, media, token, t, onSaved, onError }) 
         <button type="button" className="ghost" onClick={() => api(`/api/mounts/${mount.id}/disconnect`, { token, method: "POST", body: {} }).then(onSaved).catch(onError)}>{t("disconnect")}</button>
         <button type="button" className="danger" onClick={() => api(`/api/mounts/${mount.id}`, { token, method: "DELETE" }).then(onSaved).catch(onError)}>{t("delete")}</button>
       </div>
+      <Qualities mount={mount} token={token} t={t} onSaved={onSaved} onError={onError} />
       {note ? <p className={note === t("saved") ? "hint" : "err"} role={note === t("saved") ? "status" : "alert"}>{note}</p> : null}
     </form>
+  );
+}
+
+function Qualities({ mount, token, t, onSaved, onError }) {
+  const rows = mount.qualities || [];
+  const [bitrate, setBitrate] = useState(64000);
+  async function add() {
+    await api(`/api/mounts/${mount.id}/qualities`, { token, method: "POST", body: { bitrate: Number(bitrate) } });
+    onSaved();
+  }
+  async function remove(id) {
+    await api(`/api/mounts/${mount.id}/qualities/${id}`, { token, method: "DELETE" });
+    onSaved();
+  }
+  return (
+    <div className="quality-box">
+      <h3>{t("qualities")}</h3>
+      <p className="hint">{t("qualityHint")}</p>
+      <ul className="plain">
+        {rows.map((row) => (
+          <li key={row.id || row.path} className="backup-row">
+            <span className="ltr" dir="ltr">{Math.round(Number(row.bitrate) / 1000)} {t("kbps")} {row.path}</span>
+            {row.failed ? <span className="err">{t("failed")}</span> : null}
+            {row.primary ? null : <button type="button" className="ghost" onClick={() => remove(row.id).catch(onError)}>{t("delete")}</button>}
+          </li>
+        ))}
+      </ul>
+      <div className="row">
+        <label className="field">{t("kbps")}
+          <select className="ltr" dir="ltr" value={bitrate} onChange={(e) => setBitrate(e.target.value)}>
+            {BITRATES.map((rate) => <option key={rate} value={rate}>{Math.round(rate / 1000)}</option>)}
+          </select>
+        </label>
+        <button type="button" onClick={() => add().catch(onError)}>{t("addQuality")}</button>
+      </div>
+    </div>
   );
 }
 
@@ -1844,7 +1884,7 @@ function ListenerTable({ mount, token, t, onChange }) {
   );
 }
 
-function Library({ token, t }) {
+function Library({ token, t, owner }) {
   const [stations, setStations] = useState([]);
   const [station, setStation] = useState("");
   const [media, setMedia] = useState([]);
@@ -1855,6 +1895,16 @@ function Library({ token, t }) {
   const [summary, setSummary] = useState("");
   const [importError, setImportError] = useState("");
   const [importing, setImporting] = useState(false);
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [sourceError, setSourceError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [playlists, setPlaylists] = useState([]);
+  const [playlistPick, setPlaylistPick] = useState("new");
+  const [playlistName, setPlaylistName] = useState("");
+  const [jobs, setJobs] = useState([]);
+  const [ytdlpFound, setYtdlpFound] = useState(true);
+  const [watch, setWatch] = useState(0);
+  const seen = useRef(new Set());
   useEffect(() => {
     api("/api/stations", { token }).then((rows) => {
       setStations(rows);
@@ -1876,9 +1926,43 @@ function Library({ token, t }) {
   }
   useEffect(() => { if (station) reload(station, q); }, [station]);
   useEffect(() => {
+    if (!station) { setPlaylists([]); return; }
+    api(`/api/playlists?station=${encodeURIComponent(station)}`, { token }).then((rows) => {
+      setPlaylists(Array.isArray(rows) ? rows : []);
+    }).catch(() => setPlaylists([]));
+  }, [station, token, watch]);
+  useEffect(() => {
     const timer = setTimeout(() => { if (station) reload(station, q); }, 250);
     return () => clearTimeout(timer);
   }, [q]);
+  useEffect(() => {
+    let stop = false;
+    let timer;
+    const tick = async () => {
+      try {
+        const data = await api("/api/media/sources", { token });
+        if (stop) return;
+        setYtdlpFound(data.ytdlp_found !== false);
+        const next = data.jobs || [];
+        setJobs(next);
+        if (next.some((job) => job.status === "running")) timer = setTimeout(tick, 1000);
+      } catch {
+        /* the desk keeps polling its own pages */
+      }
+    };
+    tick();
+    return () => { stop = true; clearTimeout(timer); };
+  }, [token, watch]);
+  useEffect(() => {
+    let changed = false;
+    for (const job of jobs) {
+      if (job.status !== "running" && job.id && !seen.current.has(job.id)) {
+        seen.current.add(job.id);
+        if (job.station_id === station) changed = true;
+      }
+    }
+    if (changed && station) reload(station, q);
+  }, [jobs]);
   async function upload(e) {
     const file = e.target.files?.[0];
     if (!file || !station) return;
@@ -1910,6 +1994,37 @@ function Library({ token, t }) {
       setImporting(false);
     }
   }
+  async function addSource(e) {
+    e.preventDefault();
+    if (!station || !sourceUrl.trim() || adding) return;
+    if (playlistPick === "new" && !playlistName.trim()) {
+      setSourceError(t("newPlaylistName"));
+      return;
+    }
+    setAdding(true);
+    setSourceError("");
+    try {
+      const job = await api("/api/media/sources", {
+        token,
+        method: "POST",
+        body: {
+          station_id: station,
+          urls: sourceUrl,
+          playlist_id: playlistPick === "new" ? "" : playlistPick,
+          playlist_name: playlistPick === "new" ? playlistName.trim() : "",
+        },
+      });
+      setJobs((cur) => [job, ...cur.filter((row) => row.id !== job.id)]);
+      setSourceUrl("");
+      setWatch((n) => n + 1);
+    } catch (err) {
+      setSourceError(err.message || t("actionFailed"));
+    } finally {
+      setAdding(false);
+    }
+  }
+  const running = jobs.filter((job) => job.status === "running");
+  const shown = running.length ? running : jobs.slice(0, 1);
   return (
     <section>
       <div className="page-head"><h1>{t("library")}</h1></div>
@@ -1931,6 +2046,28 @@ function Library({ token, t }) {
       </form>
       {summary ? <p className="hint" role="status">{summary}</p> : null}
       {importError ? <p className="err" role="alert">{importError}</p> : null}
+      <form className="panel source-form" onSubmit={addSource}>
+        <label className="field">{t("sourceUrl")}
+          <textarea className="ltr" dir="ltr" spellCheck={false} autoComplete="off" rows={8} value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder={"https://"} />
+          <small>{t("sourceHint")}</small>
+        </label>
+        <label className="field">{t("sourcePlaylistPick")}
+          <select value={playlistPick} onChange={(e) => setPlaylistPick(e.target.value)}>
+            <option value="new">{t("newPlaylist")}</option>
+            {playlists.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select>
+        </label>
+        {playlistPick === "new" ? (
+          <label className="field">{t("newPlaylistName")}
+            <input value={playlistName} onChange={(e) => setPlaylistName(e.target.value)} />
+          </label>
+        ) : null}
+        <div className="row"><button type="submit" disabled={adding || running.length > 0 || !station || !sourceUrl.trim()}>{t("addSource")}</button></div>
+      </form>
+      {ytdlpFound ? null : <p className="hint warn" role="status">{owner ? t("ytdlpMissing") : t("ytdlpMissingUser")}</p>}
+      {sourceError ? <p className="err" role="alert">{sourceMessage(sourceError, t)}</p> : null}
+      {shown.map((job) => <SourceProgress key={job.id} job={job} t={t} />)}
+      {owner ? <ProxySettings token={token} t={t} /> : null}
       <Notice phase={phase} error={error} t={t} onRetry={() => reload()} empty={phase === "ready" && !!station && media.length === 0} emptyText={t("libraryEmpty")} />
       {phase === "ready" && stations.length === 0 ? <Notice phase="ready" empty emptyText={t("stationsEmpty")} t={t} /> : null}
       {media.length > 0 ? (
@@ -1944,6 +2081,199 @@ function Library({ token, t }) {
         </div>
       ) : null}
     </section>
+  );
+}
+
+function sourceMessage(text, t) {
+  if (!text) return "";
+  const raw = String(text);
+  const lower = raw.toLowerCase();
+  if (
+    raw === "YouTube asked for a sign-in. Set a cookies file."
+    || lower.includes("sign in to confirm")
+    || lower.includes("not a bot")
+    || lower.includes("cookies-from-browser")
+    || lower.includes("how-do-i-pass-cookies")
+    || lower.includes("exporting-youtube-cookies")
+  ) {
+    return t("youtubeSignIn");
+  }
+  if (raw === "The YouTube cookies file is missing.") return t("cookiesMissing");
+  if (raw === "The YouTube cookies path is not a file.") return t("cookiesNotFile");
+  if (lower.includes("netscape http cookie") || lower.includes("#httponly_")) return t("sourceFailed");
+  if (raw.includes("\t") && raw.split("\t").length >= 7) return t("sourceFailed");
+  return raw;
+}
+
+function SourceProgress({ job, t }) {
+  const total = Number(job.total) || 0;
+  const done = Number(job.done) || 0;
+  const count = total > 0 ? t("sourceCount").replace("{done}", String(done)).replace("{total}", String(total)) : "";
+  const headline = job.status === "failed" ? t("sourceFailed") : job.status === "done" ? t("sourceDone") : total === 0 ? t("sourceListing") : count;
+  return (
+    <article className="panel source-progress" aria-live="polite">
+      <h2>{t("addSource")}</h2>
+      <p className="hint" role="status">
+        {headline}
+        {job.current ? <span className="ltr"> · {job.current}</span> : null}
+      </p>
+      {job.error ? <p className="err" role="alert">{sourceMessage(job.error, t)}</p> : null}
+      {job.playlist_name ? <p className="hint">{t("sourcePlaylist")}: {job.playlist_name}</p> : null}
+      {job.note ? <p className="hint">{job.note}</p> : null}
+      {job.status === "done" ? <p className="hint">{t("sourceNote")}</p> : null}
+      {Array.isArray(job.items) && job.items.length > 0 ? (
+        <ul className="plain source-items">
+          {job.items.map((item, index) => {
+            const name = item.artist ? `${item.artist} — ${item.title}` : (item.title || t("sourceItem"));
+            const detail = item.status === "downloading" ? t("sourceDownloading") : item.status === "ok" ? (item.from === "soundcloud" ? t("fromSoundCloud") : item.from === "youtube" ? t("fromYouTube") : t("imported")) : sourceMessage(item.error, t);
+            return (
+              <li key={`${item.media_id || "item"}-${index}`}>
+                <span className="ltr">{name}</span>
+                {detail ? <span className={item.status === "error" ? "err" : "hint"}>{detail}</span> : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </article>
+  );
+}
+
+function ProxySettings({ token, t }) {
+  const [form, setForm] = useState(null);
+  const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const [cookiesFile, setCookiesFile] = useState("");
+  const [clearCookies, setClearCookies] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    api("/api/settings/sources", { token }).then((row) => {
+      setForm({
+        ytdlp_path: row.ytdlp_path || "yt-dlp",
+        ytdlp_found: row.ytdlp_found !== false,
+        cookies_file_set: !!row.cookies_file_set,
+        cookies_browser: row.cookies_browser || "",
+        mode: row.proxy?.mode || "off",
+        host: row.proxy?.host || "",
+        port: row.proxy?.port ? String(row.proxy.port) : "",
+        username: row.proxy?.username || "",
+        password_set: !!row.proxy?.password_set,
+      });
+    }).catch((err) => setError(err.message || t("actionFailed")));
+  }, [token]);
+  if (!form) {
+    return error ? <p className="err" role="alert">{error}</p> : null;
+  }
+  async function save(e) {
+    e.preventDefault();
+    setSaving(true);
+    setNote("");
+    setError("");
+    try {
+      const row = await api("/api/settings/sources", {
+        token,
+        method: "PATCH",
+        body: {
+          ytdlp_path: form.ytdlp_path,
+          cookies_file: cookiesFile,
+          clear_cookies_file: clearCookies,
+          cookies_browser: form.cookies_browser,
+          proxy: {
+            mode: form.mode,
+            host: form.host.trim(),
+            port: Number(form.port) || 0,
+            username: form.username,
+            password,
+            clear_password: clearPassword,
+          },
+        },
+      });
+      setForm({
+        ytdlp_path: row.ytdlp_path || "yt-dlp",
+        ytdlp_found: row.ytdlp_found !== false,
+        cookies_file_set: !!row.cookies_file_set,
+        cookies_browser: row.cookies_browser || "",
+        mode: row.proxy?.mode || "off",
+        host: row.proxy?.host || "",
+        port: row.proxy?.port ? String(row.proxy.port) : "",
+        username: row.proxy?.username || "",
+        password_set: !!row.proxy?.password_set,
+      });
+      setPassword("");
+      setClearPassword(false);
+      setCookiesFile("");
+      setClearCookies(false);
+      setNote(t("saved"));
+    } catch (err) {
+      setError(err.message || t("actionFailed"));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <form className="panel proxy-form" onSubmit={save}>
+      <h2>{t("importProxy")}</h2>
+      <p className="hint">{t("importProxyHint")}</p>
+      {form.ytdlp_found ? null : <p className="hint warn" role="status">{t("ytdlpMissing")}</p>}
+      <div className="grid">
+        <label className="field">{t("ytdlpPath")}
+          <input className="ltr" dir="ltr" spellCheck={false} autoComplete="off" value={form.ytdlp_path} onChange={(e) => setForm({ ...form, ytdlp_path: e.target.value })} />
+          <small>{t("ytdlpPathHint")}</small>
+        </label>
+        <label className="field">{t("proxyMode")}
+          <select value={form.mode} onChange={(e) => setForm({ ...form, mode: e.target.value })}>
+            <option value="off">{t("proxyOff")}</option>
+            <option value="http">{t("proxyHttp")}</option>
+            <option value="https">{t("proxyHttps")}</option>
+            <option value="socks5">{t("proxySocks5")}</option>
+          </select>
+        </label>
+        <label className="field">{t("proxyHost")}
+          <input className="ltr" dir="ltr" spellCheck={false} autoComplete="off" value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} />
+        </label>
+        <label className="field">{t("proxyPort")}
+          <input className="ltr" dir="ltr" inputMode="numeric" autoComplete="off" value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} />
+        </label>
+        <label className="field">{t("proxyUser")}
+          <input className="ltr" dir="ltr" autoComplete="off" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
+        </label>
+        <label className="field">{t("proxyPassword")}
+          <input className="ltr" dir="ltr" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <small>{form.password_set ? t("proxyKeep") : t("proxyOptional")}</small>
+        </label>
+      </div>
+      <label className="check">
+        <input type="checkbox" checked={clearPassword} onChange={(e) => setClearPassword(e.target.checked)} />
+        {t("proxyClear")}
+      </label>
+      <h2>{t("youtubeCookies")}</h2>
+      <p className="hint">{t("youtubeCookiesHint")}</p>
+      <div className="grid">
+        <label className="field">{t("cookiesFile")}
+          <input className="ltr" dir="ltr" spellCheck={false} autoComplete="off" value={cookiesFile} onChange={(e) => setCookiesFile(e.target.value)} />
+          <small>{form.cookies_file_set ? t("cookiesFileSet") : t("cookiesFileHint")}</small>
+        </label>
+        <label className="field">{t("cookiesBrowser")}
+          <select value={form.cookies_browser} onChange={(e) => setForm({ ...form, cookies_browser: e.target.value })}>
+            <option value="">{t("cookiesBrowserNone")}</option>
+            <option value="chrome">chrome</option>
+            <option value="edge">edge</option>
+            <option value="firefox">firefox</option>
+            <option value="brave">brave</option>
+          </select>
+          <small>{t("cookiesBrowserHint")}</small>
+        </label>
+      </div>
+      <label className="check">
+        <input type="checkbox" checked={clearCookies} onChange={(e) => setClearCookies(e.target.checked)} />
+        {t("cookiesClear")}
+      </label>
+      <div className="row"><button type="submit" disabled={saving}>{t("save")}</button></div>
+      {note ? <p className="hint" role="status">{note}</p> : null}
+      {error ? <p className="err" role="alert">{error}</p> : null}
+    </form>
   );
 }
 
@@ -2271,11 +2601,11 @@ function Schedules({ token, t }) {
 function ListenPage({ slug, lang, setLang, t }) {
   const [data, setData] = useState(null);
   const [phase, setPhase] = useState("loading");
-  const [mount, setMount] = useState("");
+  const [pick, setPick] = useState("");
   const audioRef = useRef(null);
   async function reload() {
     try {
-      setData(await api(`/api/public/stations/${slug}`));
+      setData(await api(`/api/public/stations/${encodeURIComponent(slug)}`));
       setPhase("ready");
     } catch {
       setPhase("error");
@@ -2284,7 +2614,7 @@ function ListenPage({ slug, lang, setLang, t }) {
   useEffect(() => {
     let stop = false;
     const tick = () => {
-      api(`/api/public/stations/${slug}`).then((row) => {
+      api(`/api/public/stations/${encodeURIComponent(slug)}`).then((row) => {
         if (!stop) { setData(row); setPhase("ready"); }
       }).catch(() => { if (!stop) setPhase("error"); });
     };
@@ -2292,10 +2622,12 @@ function ListenPage({ slug, lang, setLang, t }) {
     const timer = setInterval(tick, 2000);
     return () => { stop = true; clearInterval(timer); };
   }, [slug]);
-  const chosen = useMemo(() => data?.mounts?.find((m) => m.path === mount) || data?.mounts?.[0], [data, mount]);
+  const radioOn = data?.radio !== false;
+  const qualities = radioOn ? (data?.qualities || []) : [];
+  const chosen = useMemo(() => qualities.find((row) => row.path === pick) || qualities[0], [qualities, pick]);
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !chosen?.hls_url) return undefined;
+    if (!audio || !radioOn || !chosen?.hls_url) return undefined;
     if (audio.canPlayType("application/vnd.apple.mpegurl")) {
       audio.src = chosen.hls_url;
       return undefined;
@@ -2305,11 +2637,14 @@ function ListenPage({ slug, lang, setLang, t }) {
     hls.loadSource(chosen.hls_url);
     hls.attachMedia(audio);
     return () => hls.destroy();
-  }, [chosen?.hls_url]);
-  const title = chosen?.now?.title || data?.name || slug;
-  const artist = chosen?.now?.artist || "";
-  const pos = finite(chosen?.position_ms) ?? finite(chosen?.now?.elapsed_ms) ?? 0;
-  const dur = finite(chosen?.duration_ms) ?? finite(chosen?.now?.duration_ms) ?? 0;
+  }, [chosen?.hls_url, radioOn]);
+  const now = data?.now || {};
+  const title = now.title || data?.name || slug;
+  const artist = now.artist || "";
+  const pos = finite(now.elapsed_ms) ?? 0;
+  const dur = finite(now.duration_ms) ?? 0;
+  const history = data?.mounts?.[0]?.history || [];
+  const coverSrc = data?.cover ? `/api/public/stations/${encodeURIComponent(slug)}/cover?v=${encodeURIComponent(now.media_id || "1")}` : "";
   return (
     <div className="air">
       <div className="air-wrap">
@@ -2324,28 +2659,30 @@ function ListenPage({ slug, lang, setLang, t }) {
             <p className="kicker">{data.genre}</p>
             <h1 dir="auto">{data.name}</h1>
             {data.description ? <p className="muted" dir="auto">{data.description}</p> : null}
-            <p className="kicker">{t("cover")}</p>
-            <div className="cover-art" data-tone={tone(title)} aria-hidden="true">{String(title).slice(0, 1)}</div>
+            {coverSrc ? <img className="cover-photo" src={coverSrc} alt={t("cover")} /> : <div className="cover-art" data-tone={tone(title)} aria-hidden="true">{String(title).slice(0, 1)}</div>}
             {artist ? <p className="artist" dir="auto">{artist}</p> : null}
-            <h2 dir="auto">{chosen?.now?.title || t("nothingPlaying")}</h2>
-            <p><span className={`badge ${modeClass(chosen?.live ? "source" : chosen?.now?.source === "relay" ? "relay" : "autodj")}`}>{modeLabel(chosen?.live ? "source" : chosen?.now?.source === "relay" ? "relay" : "autodj", t)}</span></p>
-            <ListenerProgress position={pos} duration={dur} epoch={`${chosen?.path || ""}:${chosen?.now?.title || ""}`} label={t("nowPlaying")} t={t} />
-            {(data.mounts || []).length > 1 ? (
-              <label className="field">{t("path")}
-                <select dir="ltr" value={chosen?.path || ""} onChange={(e) => setMount(e.target.value)}>
-                  {data.mounts.map((m) => <option key={m.path} value={m.path}>{m.path}</option>)}
-                </select>
-              </label>
+            <h2 dir="auto">{now.title || t("nothingPlaying")}</h2>
+            {radioOn ? <ListenerProgress position={pos} duration={dur} epoch={`${now.title || ""}:${now.media_id || ""}`} label={t("nowPlaying")} t={t} /> : <p className="state state-empty">{t("radioOff")}</p>}
+            {qualities.length > 1 ? (
+              <div className="quality-picks" role="group" aria-label={t("qualities")}>
+                {qualities.map((row) => (
+                  <button type="button" key={row.path} className={chosen?.path === row.path ? "is-on" : "ghost"} onClick={() => setPick(row.path)}>
+                    {row.kbps || Math.round(Number(row.bitrate) / 1000)} {t("kbps")}
+                  </button>
+                ))}
+              </div>
             ) : null}
-            {(data.mounts || []).length === 0 ? <Notice phase="ready" empty emptyText={t("empty")} t={t} /> : (
+            {radioOn && chosen?.hls_url ? (
               <>
-                <p className="kicker">{t("hls")}</p>
-                <audio ref={audioRef} controls />
+                <div className="row">
+                  <button type="button" onClick={() => audioRef.current?.play().catch(() => {})}>{t("play")}</button>
+                </div>
+                <audio ref={audioRef} />
               </>
-            )}
+            ) : null}
             <h3>{t("history")}</h3>
-            {(chosen?.history || []).length === 0 ? <p className="state state-empty">{t("historyEmpty")}</p> : (
-              <ul className="plain">{(chosen.history || []).map((h, i) => <li key={i} dir="auto">{h.artist ? `${h.artist} — ` : ""}{h.title}</li>)}</ul>
+            {history.length === 0 ? <p className="state state-empty">{t("historyEmpty")}</p> : (
+              <ul className="plain">{history.map((h, i) => <li key={i} dir="auto">{h.artist ? `${h.artist} — ` : ""}{h.title}</li>)}</ul>
             )}
           </section>
         ) : null}

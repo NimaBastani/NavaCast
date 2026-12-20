@@ -2,7 +2,7 @@ use crate::auth;
 use crate::error::Error;
 use crate::schedule::{self, Window};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,8 @@ pub struct User {
     pub max_bots: Option<i64>,
     pub max_recordings: Option<i64>,
     pub max_recording_bytes: Option<i64>,
+    /// Bytes per second for this user's listeners together. `None` is unlimited.
+    pub max_bandwidth_bps: Option<i64>,
 }
 
 impl User {
@@ -73,6 +75,7 @@ impl User {
             max_bots: None,
             max_recordings: None,
             max_recording_bytes: None,
+            max_bandwidth_bps: None,
         }
     }
 }
@@ -142,6 +145,17 @@ pub struct Mount {
     /// Persisted. When true, the mount keeps writing the encoded stream to disk.
     pub record: bool,
     pub record_max_ms: i64,
+}
+
+/// An extra bitrate of one mount. It is the same program, not its own playlist.
+#[derive(Clone, Debug)]
+pub struct Quality {
+    pub id: String,
+    pub mount_id: String,
+    pub path: String,
+    pub bitrate: i64,
+    pub encoder: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +254,7 @@ pub struct Output {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    db_path: PathBuf,
 }
 
 impl Store {
@@ -254,11 +269,54 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), db_path: path.to_path_buf() })
+    }
+
+    pub fn db_path(&self) -> &Path { &self.db_path }
+
+    /// Consistent copy of the live database. The destination must not exist.
+    pub fn snapshot_db(&self, dest: &Path) -> Result<(), Error> {
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        let c = self.lock();
+        let path = dest.to_string_lossy().replace('\\', "/").replace('\'', "''");
+        c.execute_batch(&format!("VACUUM INTO '{path}'"))?;
+        Ok(())
+    }
+
+    /// Close the database, run `body`, then open it again. `body` may replace
+    /// the file at [`Store::db_path`]. On failure the caller must leave the
+    /// previous file in place so the reopen still sees a database.
+    pub fn reopen_around(&self, body: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        let mut guard = self.conn.lock().expect("db");
+        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let placeholder = Connection::open_in_memory()?;
+        let old = std::mem::replace(&mut *guard, placeholder);
+        drop(old);
+        let _ = std::fs::remove_file(format!("{}-wal", self.db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.db_path.display()));
+        let outcome = body();
+        match Connection::open(&self.db_path) {
+            Ok(conn) => {
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+                migrate(&conn)?;
+                *guard = conn;
+                outcome
+            }
+            Err(err) => {
+                if let Ok(conn) = Connection::open_in_memory() {
+                    *guard = conn;
+                }
+                Err(Error::Sql(err.to_string()))
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("db")
+        // A panic in one request must not poison the database for every mount.
+        self.conn.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     pub fn count_users(&self) -> Result<i64, Error> {
@@ -310,7 +368,7 @@ impl Store {
              perm_stations=?3, perm_mounts=?4, perm_playlists=?5, perm_library=?6, perm_import=?7,
              perm_recordings=?8, perm_schedules=?9, perm_bots=?10, perm_listeners=?11, perm_takeover=?12,
              max_stations=?13, max_mounts=?14, max_playlists=?15, max_tracks=?16, max_library_bytes=?17,
-             max_bots=?18, max_recordings=?19, max_recording_bytes=?20
+             max_bots=?18, max_recordings=?19, max_recording_bytes=?20, max_bandwidth_bps=?21
              WHERE id=?1 AND role NOT IN ('owner','admin')",
             params![
                 user.id, user.disabled as i64,
@@ -318,7 +376,7 @@ impl Store {
                 user.perm_library as i64, user.perm_import as i64, user.perm_recordings as i64,
                 user.perm_schedules as i64, user.perm_bots as i64, user.perm_listeners as i64, user.perm_takeover as i64,
                 user.max_stations, user.max_mounts, user.max_playlists, user.max_tracks, user.max_library_bytes,
-                user.max_bots, user.max_recordings, user.max_recording_bytes,
+                user.max_bots, user.max_recordings, user.max_recording_bytes, user.max_bandwidth_bps,
             ],
         )?;
         if n == 0 { return Err(Error::NotFound); }
@@ -652,6 +710,7 @@ impl Store {
 
     pub fn delete_station(&self, id: &str) -> Result<(), Error> {
         let c = self.lock();
+        c.execute("DELETE FROM qualities WHERE mount_id IN (SELECT id FROM mounts WHERE station_id=?1)", params![id])?;
         c.execute("UPDATE bots SET station_id='', mount_id='' WHERE station_id=?1", params![id])?;
         c.execute("DELETE FROM stations WHERE id=?1", params![id])?;
         Ok(())
@@ -718,8 +777,41 @@ impl Store {
 
     pub fn delete_mount(&self, id: &str) -> Result<(), Error> {
         let c = self.lock();
+        c.execute("DELETE FROM qualities WHERE mount_id=?1", params![id])?;
         c.execute("DELETE FROM mounts WHERE id=?1", params![id])?;
         Ok(())
+    }
+
+    pub fn create_quality(&self, row: &Quality) -> Result<(), Error> {
+        let c = self.lock();
+        c.execute(
+            "INSERT INTO qualities (id, mount_id, path, bitrate, encoder, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![row.id, row.mount_id, row.path, row.bitrate, row.encoder, row.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_qualities(&self, mount_id: &str) -> Result<Vec<Quality>, Error> {
+        let c = self.lock();
+        let mut stmt = c.prepare("SELECT id, mount_id, path, bitrate, encoder, created_at FROM qualities WHERE mount_id=?1 ORDER BY bitrate")?;
+        let rows = stmt.query_map(params![mount_id], map_quality)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_quality(&self, id: &str) -> Result<(), Error> {
+        let c = self.lock();
+        let n = c.execute("DELETE FROM qualities WHERE id=?1", params![id])?;
+        if n == 0 { return Err(Error::NotFound); }
+        Ok(())
+    }
+
+    pub fn quality(&self, id: &str) -> Result<Option<Quality>, Error> {
+        let c = self.lock();
+        Ok(c.query_row(
+            "SELECT id, mount_id, path, bitrate, encoder, created_at FROM qualities WHERE id=?1",
+            params![id],
+            map_quality,
+        ).optional()?)
     }
 
     pub fn create_media(&self, m: &Media) -> Result<(), Error> {
@@ -1112,7 +1204,7 @@ fn load_user(c: &Connection, id: &str) -> Result<Option<User>, Error> {
     Ok(c.query_row(&sql, params![id], map_user).optional()?)
 }
 
-const USER_COLS: &str = "id, username, password_hash, role, disabled, perm_stations, perm_mounts, perm_playlists, perm_library, perm_import, perm_recordings, perm_schedules, perm_bots, perm_listeners, perm_takeover, max_stations, max_mounts, max_playlists, max_tracks, max_library_bytes, max_bots, max_recordings, max_recording_bytes";
+const USER_COLS: &str = "id, username, password_hash, role, disabled, perm_stations, perm_mounts, perm_playlists, perm_library, perm_import, perm_recordings, perm_schedules, perm_bots, perm_listeners, perm_takeover, max_stations, max_mounts, max_playlists, max_tracks, max_library_bytes, max_bots, max_recordings, max_recording_bytes, max_bandwidth_bps";
 #[derive(Clone, Debug)]
 pub struct TokenRow {
     pub id: String,
@@ -1168,6 +1260,18 @@ fn map_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         max_bots: r.get(20)?,
         max_recordings: r.get(21)?,
         max_recording_bytes: r.get(22)?,
+        max_bandwidth_bps: r.get(23)?,
+    })
+}
+
+fn map_quality(r: &rusqlite::Row<'_>) -> rusqlite::Result<Quality> {
+    Ok(Quality {
+        id: r.get(0)?,
+        mount_id: r.get(1)?,
+        path: r.get(2)?,
+        bitrate: r.get(3)?,
+        encoder: r.get(4)?,
+        created_at: r.get(5)?,
     })
 }
 fn map_station(r: &rusqlite::Row<'_>) -> rusqlite::Result<Station> {
@@ -1324,6 +1428,7 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
         "ALTER TABLE users ADD COLUMN max_bots INTEGER",
         "ALTER TABLE users ADD COLUMN max_recordings INTEGER",
         "ALTER TABLE users ADD COLUMN max_recording_bytes INTEGER",
+        "ALTER TABLE users ADD COLUMN max_bandwidth_bps INTEGER",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -1348,6 +1453,16 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
         let _ = conn.execute(sql, []);
     }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qualities (
+          id TEXT PRIMARY KEY,
+          mount_id TEXT NOT NULL,
+          path TEXT NOT NULL UNIQUE,
+          bitrate INTEGER NOT NULL,
+          encoder TEXT NOT NULL DEFAULT 'native',
+          created_at INTEGER NOT NULL
+        );",
+    )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS bots (
           id TEXT PRIMARY KEY,

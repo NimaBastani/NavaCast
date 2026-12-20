@@ -13,5 +13,8 @@
   "fade_ms": 250,
   "tz_offset_min": 0,
   "allow_private_relay": false,
-  "max_recording_bytes": 1073741824
+  "max_recording_bytes": 1073741824,
+  "listen_backlog": 4096,
+  "idle_timeout_sec": 15,
+  "_comment_scale": "One mount can feed on the order of 40 to 50 thousand Icecast listeners when the host allows it. Each listener is budgeted at 32 KiB (16 KiB queued audio plus a 16 KiB socket send buffer) and one file descriptor. Linux may double the send buffer, so a full queue can sit closer to 48 KiB. Before a large audience, raise the process file limit: Linux LimitNOFILE=65536 or higher (ulimit -n), and set net.core.somaxconn to at least 4096. Set the mount's max listeners to 0 or at least 50000; a new mount still defaults to 100. max_conns_per_ip stays 16 so one address cannot take the mount; raise it only for a carrier-grade NAT. listen_backlog 4096 and idle_timeout_sec 15 are the commercial defaults. The control port stays on 127.0.0.1."
 }

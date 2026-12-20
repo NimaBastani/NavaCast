@@ -56,10 +56,12 @@ pub fn run() -> Result<(), Error> {
     engine.set_trusted(trusted.clone());
     engine.set_recordings_root(data.join("recordings"));
     engine.set_recording_cap(cfg.max_recording_bytes);
+    engine.set_listener_idle(Duration::from_secs(cfg.idle_timeout_sec));
     let teamspeak = TeamSpeak::open(Arc::clone(&store), Arc::clone(&engine), data.join("media"));
     let admin_state = Arc::new(ApiState {
         store: Arc::clone(&store),
         engine: Arc::clone(&engine),
+        data_dir: data.clone(),
         media_root: data.join("media"),
         max_upload: cfg.max_upload_bytes,
         stream_public_url: cfg.stream_public_url.clone(),
@@ -69,10 +71,15 @@ pub fn run() -> Result<(), Error> {
         fails: crate::limit::FailWindow::new(8, Duration::from_secs(60)),
         recordings_root: data.join("recordings"),
         teamspeak: Arc::clone(&teamspeak),
+        sources: crate::sources::Hub::shared(),
     });
     let stream_addr = Config::normalize_listen(&cfg.stream_listen);
     let http_addr = Config::normalize_listen(&cfg.http_listen);
-    let mut stream_handle = stream::spawn(&stream_addr, Arc::clone(&engine), Duration::from_secs(cfg.source_timeout_sec))?;
+    let mut stream_handle = stream::spawn_with(&stream_addr, Arc::clone(&engine), stream::StreamCfg {
+        source_timeout: Duration::from_secs(cfg.source_timeout_sec),
+        header_timeout: Duration::from_secs(cfg.idle_timeout_sec),
+        backlog: cfg.listen_backlog as i32,
+    })?;
     let mut http_handle = api::spawn(&http_addr, Arc::clone(&admin_state))?;
     let mut public_handle = if cfg.public_listen.is_empty() {
         None
@@ -80,6 +87,7 @@ pub fn run() -> Result<(), Error> {
         let public_state = Arc::new(ApiState {
             store: Arc::clone(&store),
             engine: Arc::clone(&engine),
+            data_dir: data.clone(),
             media_root: data.join("media"),
             max_upload: cfg.max_upload_bytes,
             stream_public_url: cfg.stream_public_url.clone(),
@@ -89,6 +97,7 @@ pub fn run() -> Result<(), Error> {
             fails: crate::limit::FailWindow::new(8, Duration::from_secs(60)),
             recordings_root: data.join("recordings"),
             teamspeak: Arc::clone(&teamspeak),
+            sources: crate::sources::Hub::shared(),
         });
         Some(api::spawn(&Config::normalize_listen(&cfg.public_listen), public_state)?)
     };
@@ -96,9 +105,16 @@ pub fn run() -> Result<(), Error> {
     if let Some(p) = &public_handle {
         deny.push(p.addr);
     }
-    engine.set_relay_policy(cfg.allow_private_relay, deny);
+    engine.set_relay_policy(false, deny);
+    engine.set_relay_hosts(cfg.relay_allow_hosts.clone());
+    if cfg.allow_private_relay {
+        println!("navad: private and loopback targets stay closed until each host is listed in relay_allow_hosts");
+    }
     api::watch_recordings(&admin_state);
     api::sync_all(&admin_state)?;
+    let halt = engine.halt_flag();
+    let _webhook = crate::webhook::spawn(Arc::clone(&store), Arc::clone(&engine), Arc::clone(&halt));
+    let _nightly = crate::backup::spawn_nightly(Arc::clone(&store), data.clone(), cfg.tz_offset_min, halt);
     println!("navad: stream {}", stream_handle.addr);
     println!("navad: control http://{}", http_handle.addr);
     println!("navad: public stream url {}", cfg.stream_public_url);

@@ -410,7 +410,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("radio-hls-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mp3 = dir.join("tone.mp3");
-        let status = std::process::Command::new("ffmpeg")
+        let status = std::process::Command::new(crate::toolpath::resolve("", "ffmpeg"))
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "2", "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3"])
             .arg(&mp3)
             .status()
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(ts.len() % 188, 0);
         let out = dir.join("seg.ts");
         std::fs::write(&out, &ts).unwrap();
-        let probe = std::process::Command::new("ffprobe")
+        let probe = std::process::Command::new(crate::toolpath::resolve("", "ffprobe"))
             .args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"])
             .arg(&out)
             .output()

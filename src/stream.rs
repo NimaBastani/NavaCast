@@ -1,34 +1,55 @@
 //! Public stream port. Sources use SOURCE or PUT with the Icecast source
 //! protocol. Listeners receive the encoded stream or HLS.
 //! Admin routes are rejected here.
+//!
+//! The accept thread only accepts. Header bytes are read without blocking
+//! that thread, and a listener socket is handed to the fanout writer pool
+//! before this code waits on the client again.
 
 use crate::engine::{Engine, SourceMeta};
 use crate::error::Error;
 use crate::httputil::{header_safe, status_text};
 use crate::icy::{self, Head};
 use crate::ignore_sigpipe;
-use std::io::{BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const HANDSHAKE_QUEUE: usize = 1024;
+const HANDSHAKE_PENDING: usize = 1024;
+const HTTP_WORKERS: usize = 32;
+const JOB_QUEUE: usize = 512;
+const MAX_SOURCE_THREADS: usize = 64;
+const DEFAULT_BACKLOG: i32 = 4096;
+
+pub struct StreamCfg {
+    pub source_timeout: Duration,
+    pub header_timeout: Duration,
+    pub backlog: i32,
+}
 
 pub struct StreamHandle {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    conns: Arc<Mutex<Vec<(u64, TcpStream)>>>,
+    accept: Option<JoinHandle<()>>,
+    reactor: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl StreamHandle {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let conns: Vec<_> = std::mem::take(&mut *self.conns.lock().expect("conns"));
-        for (_, sock) in conns {
-            let _ = sock.shutdown(Shutdown::Both);
+        if let Some(t) = self.accept.take() {
+            let _ = crate::join_timeout(t, Duration::from_secs(2));
         }
-        if let Some(t) = self.thread.take() {
+        if let Some(t) = self.reactor.take() {
+            let _ = crate::join_timeout(t, Duration::from_secs(2));
+        }
+        for t in self.workers.drain(..) {
             let _ = crate::join_timeout(t, Duration::from_secs(2));
         }
     }
@@ -39,164 +60,333 @@ impl Drop for StreamHandle {
 }
 
 pub fn spawn(addr: &str, engine: Arc<Engine>, source_timeout: Duration) -> std::io::Result<StreamHandle> {
+    spawn_with(addr, engine, StreamCfg {
+        source_timeout,
+        header_timeout: Duration::from_secs(15),
+        backlog: DEFAULT_BACKLOG,
+    })
+}
+
+pub fn spawn_with(addr: &str, engine: Arc<Engine>, cfg: StreamCfg) -> std::io::Result<StreamHandle> {
     ignore_sigpipe();
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    raise_backlog(&listener, cfg.backlog);
     let local = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let conns = Arc::new(Mutex::new(Vec::new()));
-    let next = Arc::new(Mutex::new(1u64));
-    let stop_t = Arc::clone(&stop);
-    let conns_t = Arc::clone(&conns);
-    let next_t = Arc::clone(&next);
-    let thread = thread::Builder::new().name("stream-accept".into()).spawn(move || {
-        accept_loop(listener, engine, source_timeout, stop_t, conns_t, next_t);
+    let (accept_tx, accept_rx) = mpsc::sync_channel(HANDSHAKE_QUEUE);
+    let (job_tx, job_rx) = mpsc::sync_channel(JOB_QUEUE);
+    let sources = Arc::new(AtomicUsize::new(0));
+    let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
+    let mut workers = Vec::with_capacity(HTTP_WORKERS);
+    for _ in 0..HTTP_WORKERS {
+        let rx = Arc::clone(&job_rx);
+        let engine = Arc::clone(&engine);
+        let sources = Arc::clone(&sources);
+        let source_timeout = cfg.source_timeout;
+        let handle = thread::Builder::new()
+            .name("stream-http".into())
+            .stack_size(256 * 1024)
+            .spawn(move || worker_loop(rx, engine, source_timeout, sources))?;
+        workers.push(handle);
+    }
+    let stop_r = Arc::clone(&stop);
+    let header_timeout = cfg.header_timeout;
+    let reactor = thread::Builder::new().name("stream-read".into()).spawn(move || {
+        header_reactor(accept_rx, job_tx, stop_r, header_timeout);
     })?;
-    Ok(StreamHandle { addr: local, stop, thread: Some(thread), conns })
+    let stop_a = Arc::clone(&stop);
+    let accept = thread::Builder::new().name("stream-accept".into()).spawn(move || {
+        accept_loop(listener, accept_tx, stop_a);
+    })?;
+    Ok(StreamHandle { addr: local, stop, accept: Some(accept), reactor: Some(reactor), workers })
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    engine: Arc<Engine>,
-    source_timeout: Duration,
-    stop: Arc<AtomicBool>,
-    conns: Arc<Mutex<Vec<(u64, TcpStream)>>>,
-    next: Arc<Mutex<u64>>,
-) {
+fn raise_backlog(listener: &TcpListener, backlog: i32) {
+    let backlog = if backlog <= 0 { DEFAULT_BACKLOG } else { backlog.clamp(128, 65535) };
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::listen(std::os::fd::AsRawFd::as_raw_fd(listener), backlog);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        extern "system" {
+            fn listen(s: usize, backlog: i32) -> i32;
+        }
+        let _ = listen(listener.as_raw_socket() as usize, backlog);
+    }
+}
+
+fn accept_loop(listener: TcpListener, tx: SyncSender<(TcpStream, SocketAddr)>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((sock, peer)) => {
-                let _ = sock.set_nonblocking(false);
-                if stop.load(Ordering::SeqCst) {
-                    break;
+                let _ = sock.set_nodelay(true);
+                if tx.try_send((sock, peer)).is_err() {
+                    // Handshake queue is full. Drop the connection here so
+                    // accept itself never waits on a slow reader.
                 }
-                let id = {
-                    let mut n = next.lock().expect("id");
-                    let id = *n;
-                    *n += 1;
-                    id
-                };
-                if let Ok(tracked) = sock.try_clone() {
-                    conns.lock().expect("conns").push((id, tracked));
-                }
-                let engine = Arc::clone(&engine);
-                let conns = Arc::clone(&conns);
-                thread::spawn(move || {
-                    let _ = handle(sock, peer, engine, source_timeout);
-                    conns.lock().expect("conns").retain(|(i, _)| *i != id);
-                });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(50)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(_) if stop.load(Ordering::SeqCst) => break,
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => thread::sleep(Duration::from_millis(5)),
         }
     }
 }
 
-fn handle(sock: TcpStream, peer: SocketAddr, engine: Arc<Engine>, source_timeout: Duration) -> std::io::Result<()> {
-    let _ = sock.set_nodelay(true);
-    sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(sock);
-    let head_bytes = match icy::read_head(&mut reader) {
-        Ok(b) => b,
-        Err(_) => return Ok(()),
-    };
-    let head = match icy::parse_head(&head_bytes) {
-        Ok(h) => h,
-        Err(_) => {
-            let _ = write_simple(reader.get_mut(), 400, "bad request");
-            return Ok(());
-        }
-    };
-    if icy::is_admin_path(&head.path) || head.path.to_ascii_lowercase().contains("/api") {
-        let _ = write_simple(reader.get_mut(), 404, "not found");
-        return Ok(());
-    }
-    match head.method.as_str() {
-        "SOURCE" | "PUT" => handle_source(reader, peer, head, engine, source_timeout),
-        "GET" | "HEAD" => handle_get(reader, peer, head, engine),
-        "OPTIONS" => {
-            let _ = write_simple(reader.get_mut(), 204, "");
-            Ok(())
-        }
-        _ => {
-            let _ = write_simple(reader.get_mut(), 405, "method");
-            Ok(())
-        }
-    }
+struct Pending {
+    sock: TcpStream,
+    peer: SocketAddr,
+    buf: Vec<u8>,
+    start: Instant,
 }
 
-fn handle_source(
-    mut reader: BufReader<TcpStream>,
+struct Job {
+    sock: TcpStream,
     peer: SocketAddr,
     head: Head,
-    engine: Arc<Engine>,
-    source_timeout: Duration,
-) -> std::io::Result<()> {
+    leftover: Vec<u8>,
+}
+
+fn header_reactor(rx: Receiver<(TcpStream, SocketAddr)>, jobs: SyncSender<Job>, stop: Arc<AtomicBool>, header_timeout: Duration) {
+    let header_timeout = if header_timeout.is_zero() { Duration::from_secs(15) } else { header_timeout };
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut rx_open = true;
+    while !stop.load(Ordering::SeqCst) {
+        if rx_open && pending.len() < HANDSHAKE_PENDING {
+            loop {
+                if pending.len() >= HANDSHAKE_PENDING {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok((sock, peer)) => {
+                        let _ = sock.set_nonblocking(true);
+                        let _ = sock.set_nodelay(true);
+                        pending.push(Pending { sock, peer, buf: Vec::new(), start: Instant::now() });
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        rx_open = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < pending.len() {
+            if pending[i].start.elapsed() > header_timeout || pending[i].buf.len() > icy::MAX_HEAD {
+                pending.swap_remove(i);
+                continue;
+            }
+            let mut tmp = [0u8; 2048];
+            match pending[i].sock.read(&mut tmp) {
+                Ok(0) => {
+                    pending.swap_remove(i);
+                }
+                Ok(n) => {
+                    pending[i].buf.extend_from_slice(&tmp[..n]);
+                    if let Some(end) = header_end(&pending[i].buf) {
+                        let item = pending.swap_remove(i);
+                        let head_bytes = item.buf[..end].to_vec();
+                        let leftover = item.buf[end..].to_vec();
+                        match icy::parse_head(&head_bytes) {
+                            Ok(head) => {
+                                let _ = jobs.try_send(Job { sock: item.sock, peer: item.peer, head, leftover });
+                            }
+                            Err(_) => reply_now(item.sock, 400, "bad request"),
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => i += 1,
+                Err(_) => {
+                    pending.swap_remove(i);
+                }
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if !rx_open && pending.is_empty() {
+            break;
+        }
+        if pending.is_empty() && rx_open {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok((sock, peer)) => {
+                    let _ = sock.set_nonblocking(true);
+                    let _ = sock.set_nodelay(true);
+                    pending.push(Pending { sock, peer, buf: Vec::new(), start: Instant::now() });
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => rx_open = false,
+            }
+        } else if !pending.is_empty() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+fn header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(i + 4);
+    }
+    buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2)
+}
+
+fn worker_loop(rx: Arc<std::sync::Mutex<Receiver<Job>>>, engine: Arc<Engine>, source_timeout: Duration, sources: Arc<AtomicUsize>) {
+    loop {
+        let job = {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv()
+        };
+        let Ok(job) = job else { break };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch(job, &engine, source_timeout, &sources);
+        }));
+    }
+}
+
+fn dispatch(job: Job, engine: &Arc<Engine>, source_timeout: Duration, sources: &Arc<AtomicUsize>) {
+    let mut conn = Conn { sock: job.sock, pending: job.leftover };
+    let _ = conn.set_nonblocking(false);
+    let _ = conn.set_nodelay(true);
+    if stream_closed(&job.head.path) {
+        let _ = write_simple(&mut conn.sock, 404, "not found");
+        return;
+    }
+    match job.head.method.as_str() {
+        "SOURCE" | "PUT" => {
+            let live = sources.fetch_add(1, Ordering::SeqCst);
+            if live >= MAX_SOURCE_THREADS {
+                sources.fetch_sub(1, Ordering::SeqCst);
+                let _ = write_simple(&mut conn.sock, 503, "unavailable");
+                return;
+            }
+            let engine = Arc::clone(engine);
+            let sources_thread = Arc::clone(sources);
+            let head = job.head;
+            let peer = job.peer;
+            if thread::Builder::new().name("stream-source".into()).stack_size(256 * 1024).spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = handle_source(conn, peer, head, engine, source_timeout);
+                }));
+                sources_thread.fetch_sub(1, Ordering::SeqCst);
+            }).is_err() {
+                sources.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        "GET" | "HEAD" => {
+            let _ = handle_get(conn, job.peer, job.head, Arc::clone(engine));
+        }
+        "OPTIONS" => {
+            let _ = write_simple(&mut conn.sock, 204, "");
+        }
+        _ => {
+            let _ = write_simple(&mut conn.sock, 405, "method");
+        }
+    }
+}
+
+struct Conn {
+    sock: TcpStream,
+    pending: Vec<u8>,
+}
+
+impl Conn {
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> { self.sock.set_read_timeout(t) }
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()> { self.sock.set_write_timeout(t) }
+    fn set_nodelay(&self, on: bool) -> std::io::Result<()> { self.sock.set_nodelay(on) }
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> { self.sock.set_nonblocking(on) }
+    fn try_clone_sock(&self) -> std::io::Result<TcpStream> { self.sock.try_clone() }
+    fn into_sock(self) -> TcpStream { self.sock }
+}
+
+impl Read for Conn {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if !self.pending.is_empty() {
+            let n = self.pending.len().min(out.len());
+            out[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            return Ok(n);
+        }
+        self.sock.read(out)
+    }
+}
+
+fn handle_source(mut conn: Conn, peer: SocketAddr, head: Head, engine: Arc<Engine>, source_timeout: Duration) -> std::io::Result<()> {
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
     let (mount, _rest) = match resolve(&engine, &head.path) {
         Some((m, rest)) if rest.is_empty() => (m, rest),
         _ => {
-            let _ = write_simple(reader.get_mut(), 404, "not found");
+            let _ = write_simple(&mut conn.sock, 404, "not found");
             return Ok(());
         }
     };
     let (user, pass) = icy::basic_auth(head.get("authorization").unwrap_or("")).unwrap_or_default();
     let meta = meta_from(&head);
-    let kill = reader.get_ref().try_clone()?;
+    let kill = conn.try_clone_sock()?;
     let guard = match engine.open_source(&mount, &user, &pass, meta, Box::new(move || {
         let _ = kill.shutdown(Shutdown::Both);
     }), &peer.ip().to_string()) {
         Ok(g) => g,
         Err(Error::Limit) => {
-            let _ = write_simple(reader.get_mut(), 429, "slow down");
+            let _ = write_simple(&mut conn.sock, 429, "slow down");
             return Ok(());
         }
         Err(Error::Unauthorized) => {
-            let _ = write_headers(reader.get_mut(), 401, &[("WWW-Authenticate", "Basic realm=\"NavaCast\"")], b"unauthorized");
+            let _ = write_headers(&mut conn.sock, 401, &[("WWW-Authenticate", "Basic realm=\"NavaCast\"")], b"unauthorized");
             return Ok(());
         }
         Err(Error::Busy) => {
-            let _ = write_simple(reader.get_mut(), 403, "mount busy");
+            let _ = write_simple(&mut conn.sock, 403, "mount busy");
             return Ok(());
         }
         Err(Error::Bitrate) => {
-            let _ = write_simple(reader.get_mut(), 409, "bitrate");
+            let _ = write_simple(&mut conn.sock, 409, "bitrate");
             return Ok(());
         }
         Err(Error::NotFound) => {
-            let _ = write_simple(reader.get_mut(), 404, "not found");
+            let _ = write_simple(&mut conn.sock, 404, "not found");
             return Ok(());
         }
         Err(_) => {
-            let _ = write_simple(reader.get_mut(), 400, "bad request");
+            let _ = write_simple(&mut conn.sock, 400, "bad request");
             return Ok(());
         }
     };
     if head.get("expect").unwrap_or("").eq_ignore_ascii_case("100-continue") {
-        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = conn.sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
     }
-    write_stream_ok(reader.get_mut())?;
-    reader.get_mut().set_read_timeout(Some(source_timeout))?;
-    let _ = guard.run(Box::new(reader));
+    write_stream_ok(&mut conn.sock)?;
+    conn.set_read_timeout(Some(source_timeout))?;
+    let _ = guard.run(Box::new(conn));
     Ok(())
 }
 
-fn handle_get(mut reader: BufReader<TcpStream>, peer: SocketAddr, head: Head, engine: Arc<Engine>) -> std::io::Result<()> {
+fn handle_get(mut conn: Conn, peer: SocketAddr, head: Head, engine: Arc<Engine>) -> std::io::Result<()> {
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
     let Some((mount, rest)) = resolve(&engine, &head.path) else {
-        let _ = write_simple(reader.get_mut(), 404, "not found");
+        let _ = write_simple(&mut conn.sock, 404, "not found");
         return Ok(());
     };
     if !engine.path_public(&mount) {
-        let _ = write_simple(reader.get_mut(), 404, "not found");
+        let _ = write_simple(&mut conn.sock, 404, "not found");
         return Ok(());
     }
     if rest == "/index.m3u8" || rest == "/playlist.m3u8" {
         let base = engine.stream_base(&peer.ip().to_string(), head.get("x-forwarded-host"), head.get("x-forwarded-proto"));
         let Some(body) = engine.hls_playlist_for(&mount, &base) else {
-            let _ = write_simple(reader.get_mut(), 404, "not found");
+            let _ = write_simple(&mut conn.sock, 404, "not found");
             return Ok(());
         };
-        return write_headers(reader.get_mut(), 200, &[
+        return write_headers(&mut conn.sock, 200, &[
             ("Content-Type", "application/vnd.apple.mpegurl"),
             ("Cache-Control", "no-cache"),
             ("Access-Control-Allow-Origin", "*"),
@@ -208,29 +398,29 @@ fn handle_get(mut reader: BufReader<TcpStream>, peer: SocketAddr, head: Head, en
     });
     if let Some(name) = seg_name {
         let Some(body) = engine.hls_segment(&mount, name) else {
-            let _ = write_simple(reader.get_mut(), 404, "not found");
+            let _ = write_simple(&mut conn.sock, 404, "not found");
             return Ok(());
         };
-        return write_headers(reader.get_mut(), 200, &[
+        return write_headers(&mut conn.sock, 200, &[
             ("Content-Type", "video/mp2t"),
             ("Cache-Control", "public, max-age=60"),
             ("Access-Control-Allow-Origin", "*"),
         ], &body);
     }
     if !rest.is_empty() {
-        let _ = write_simple(reader.get_mut(), 404, "not found");
+        let _ = write_simple(&mut conn.sock, 404, "not found");
         return Ok(());
     }
     let ip = peer.ip().to_string();
     if let Err(err) = engine.listener_allowed(&mount, &ip) {
         let code = if matches!(err, Error::Limit) { 503 } else { 404 };
-        let _ = write_simple(reader.get_mut(), code, "unavailable");
+        let _ = write_simple(&mut conn.sock, code, "unavailable");
         return Ok(());
     }
-    let status = engine.status().into_iter().find(|s| s.path == mount);
-    let name = status.as_ref().map(|s| s.station_name.clone()).unwrap_or_else(|| "NavaCast".into());
-    let br = status.as_ref().map(|s| s.bitrate).unwrap_or(128_000);
-    let encoder = status.as_ref().map(|s| s.encoder.as_str()).unwrap_or("native");
+    let meta = engine.stream_meta(&mount);
+    let name = meta.as_ref().map(|s| s.station_name.clone()).unwrap_or_else(|| "NavaCast".into());
+    let br = meta.as_ref().map(|s| s.bitrate).unwrap_or(128_000);
+    let encoder = meta.as_ref().map(|s| s.encoder.as_str()).unwrap_or("native");
     let content_type = crate::encoder::content_type(encoder);
     let want_meta = head.get("icy-metadata").unwrap_or("0") == "1";
     let icy_name = header_safe(&name);
@@ -243,15 +433,26 @@ fn handle_get(mut reader: BufReader<TcpStream>, peer: SocketAddr, head: Head, en
         extra.push_str(&format!("icy-metaint: {meta_int}\r\n"));
     }
     let head_out = format!("HTTP/1.0 200 OK\r\n{extra}\r\n");
-    reader.get_mut().write_all(head_out.as_bytes())?;
+    conn.sock.write_all(head_out.as_bytes())?;
     if head.method == "HEAD" {
         return Ok(());
     }
-    let _ = reader.get_mut().set_write_timeout(Some(Duration::from_secs(20)));
-    let sock = reader.into_inner();
-    let ua = head.get("user-agent").unwrap_or("");
-    let _ = engine.serve_listener(&mount, &ip, ua, want_meta, sock);
+    let ua = head.get("user-agent").unwrap_or("").to_string();
+    let sock = conn.into_sock();
+    let _ = engine.serve_socket(&mount, &ip, &ua, want_meta, sock);
     Ok(())
+}
+
+fn stream_closed(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if icy::is_admin_path(path) || lower.contains("/api") || lower.contains('\\') {
+        return true;
+    }
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return true;
+    }
+    let first = lower.trim_matches('/').split(['/', '?']).next().unwrap_or("");
+    matches!(first, "admin" | "recordings" | "media" | "api")
 }
 
 fn resolve(engine: &Engine, path: &str) -> Option<(String, String)> {
@@ -286,6 +487,12 @@ fn meta_from(head: &Head) -> SourceMeta {
 
 fn write_stream_ok(sock: &mut TcpStream) -> std::io::Result<()> {
     sock.write_all(b"HTTP/1.0 200 OK\r\nServer: navad\r\n\r\n")
+}
+
+fn reply_now(mut sock: TcpStream, code: u16, body: &str) {
+    let _ = sock.set_nonblocking(false);
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = write_simple(&mut sock, code, body);
 }
 
 fn write_simple(sock: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
@@ -447,6 +654,43 @@ mod tests {
     }
 
     #[test]
+    fn stream_port_does_not_read_the_data_directory() {
+        let dir = std::env::temp_dir().join(format!("radio-data-{}", uniq()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("recordings")).unwrap();
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let secret = b"DATA-DIR-SECRET-BYTES";
+        std::fs::write(dir.join("recordings").join("secret.mp3"), secret).unwrap();
+        std::fs::write(dir.join("media").join("secret.mp3"), secret).unwrap();
+        std::fs::write(dir.join("navad.db"), secret).unwrap();
+        let (engine, _) = engine_pcm(dir.clone(), 4, false, 320_000);
+        let handle = spawn("127.0.0.1:0", Arc::clone(&engine), Duration::from_secs(2)).unwrap();
+        for path in [
+            "/",
+            "/index.html",
+            "/admin",
+            "/api/tokens",
+            "/api/stations",
+            "/recordings/secret.mp3",
+            "/media/secret.mp3",
+            "/navad.db",
+            "/live/%2e%2e/recordings/secret.mp3",
+            "/live/seg/../../secret.mp3",
+        ] {
+            let mut s = TcpStream::connect(handle.addr).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.0\r\nAuthorization: Bearer nv_secret\r\n\r\n").as_bytes()).unwrap();
+            let (code, body) = read_http(&mut s);
+            assert!(code == 400 || code == 404, "{path} -> {code}");
+            assert!(!body.windows(secret.len()).any(|w| w == secret), "{path} returned a data file");
+            let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            assert!(!text.contains("\"token\""), "{path}");
+            assert!(!text.contains("access-control-allow-credentials"), "{path}");
+            assert!(!text.contains("id=\"root\""), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn admin_routes_stay_off_the_stream_port() {
         let dir = std::env::temp_dir().join(format!("radio-admin-off-{}", uniq()));
         let _ = std::fs::create_dir_all(&dir);
@@ -589,6 +833,28 @@ mod tests {
             }
         }
         panic!("autodj did not resume");
+    }
+
+    #[test]
+    fn half_open_sockets_do_not_stall_a_listener() {
+        let dir = std::env::temp_dir().join(format!("radio-half-{}", uniq()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (engine, _) = engine_pcm(dir, 8, false, 320_000);
+        let handle = spawn("127.0.0.1:0", Arc::clone(&engine), Duration::from_secs(2)).unwrap();
+        let mut stalled = Vec::new();
+        for _ in 0..200 {
+            let sock = TcpStream::connect(handle.addr).unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+            stalled.push(sock);
+        }
+        let mut listener = connect_listener(handle.addr);
+        listener.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 128];
+        let n = listener.read(&mut buf).expect("listener stalled behind half-open sockets");
+        assert!(n > 0);
+        assert!(buf.windows(4).any(|w| w == b"200 ") || buf.windows(12).any(|w| w == b"icy-name: Ni") || n > 16);
+        drop(stalled);
+        engine.shutdown();
     }
 
     fn uniq() -> u64 {

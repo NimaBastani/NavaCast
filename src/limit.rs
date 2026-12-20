@@ -138,11 +138,17 @@ pub fn client_ip(peer: &str, forwarded: Option<&str>, trusted: &Trusted) -> Stri
         return host;
     }
     let Some(xff) = forwarded else { return host };
-    let first = xff.split(',').next().unwrap_or("").trim();
-    if first.is_empty() {
-        return host;
+    // The rightmost hop a trusted proxy appended is the client. A value the
+    // client stuffed at the front cannot pick a fresh rate-limit key.
+    let hops: Vec<&str> = xff.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    for hop in hops.iter().rev() {
+        let name = peer_host(hop);
+        match name.parse::<IpAddr>() {
+            Ok(addr) if trusted.contains(addr) => continue,
+            _ => return name,
+        }
     }
-    peer_host(first)
+    host
 }
 
 fn peer_host(peer: &str) -> String {
@@ -175,6 +181,8 @@ mod tests {
         assert_eq!(client_ip("127.0.0.1:9", Some("203.0.113.5"), &t), "203.0.113.5");
         assert_eq!(client_ip("198.51.100.8:9", Some("203.0.113.5"), &t), "198.51.100.8");
         assert_eq!(client_ip("10.0.0.1:9", None, &t), "10.0.0.1");
+        assert_eq!(client_ip("127.0.0.1:9", Some("1.2.3.4, 203.0.113.5"), &t), "203.0.113.5");
+        assert_eq!(client_ip("127.0.0.1:9", Some("203.0.113.5, 127.0.0.1"), &t), "203.0.113.5");
     }
 
     #[test]

@@ -46,6 +46,23 @@ pub fn hash_with(password: &str, p: HashParams) -> Result<String, Error> {
 }
 
 /// Verify an argon2id PHC string. Malformed or hostile parameter sets return false.
+/// Check a stored hash. A missing account still runs a verify so the two cases take the same shape of work.
+pub fn verify_login(stored: Option<&str>, password: &str) -> bool {
+    match stored {
+        Some(hash) if !hash.is_empty() => verify_password(hash, password),
+        _ => {
+            let _ = verify_password(dummy_phc(), password);
+            false
+        }
+    }
+}
+
+fn dummy_phc() -> &'static str {
+    use std::sync::OnceLock;
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| hash_with("navacast-timing-pad", HashParams::strong()).unwrap_or_default()).as_str()
+}
+
 pub fn verify_password(encoded: &str, password: &str) -> bool {
     if password.is_empty() || password.len() > 256 {
         return false;

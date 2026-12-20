@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { api } from "./api.js";
 
 const PERMS = ["stations", "mounts", "playlists", "library", "import", "recordings", "schedules", "bots", "listeners", "takeover"];
-const QUOTAS = ["max_stations", "max_mounts", "max_playlists", "max_tracks", "max_library_bytes", "max_bots", "max_recordings", "max_recording_bytes"];
+const QUOTAS = ["max_stations", "max_mounts", "max_playlists", "max_tracks", "max_library_bytes", "max_bots", "max_recordings", "max_recording_bytes", "max_bandwidth_bps"];
 const BYTE_QUOTAS = new Set(["max_library_bytes", "max_recording_bytes"]);
 
 const EMPTY_PERMS = () => Object.fromEntries(PERMS.map((key) => [key, true]));
@@ -40,7 +40,7 @@ export function AccountUsage({ token, t }) {
         {QUOTAS.map((key) => (
           <article key={key} className="metric">
             <span>{t(key)}</span>
-            <strong className="ltr" dir="ltr">{capText(usage[key.replace("max_", "")] ?? usage[usageKey(key)], quotas[key], t, BYTE_QUOTAS.has(key))}</strong>
+            <strong className="ltr" dir="ltr">{key === "max_bandwidth_bps" ? (quotas[key] == null ? t("unlimited") : `${quotas[key]} B/s`) : capText(usage[key.replace("max_", "")] ?? usage[usageKey(key)], quotas[key], t, BYTE_QUOTAS.has(key))}</strong>
           </article>
         ))}
       </div>
@@ -275,6 +275,7 @@ function Grants({ form, setForm, t }) {
       </div>
       <h3>{t("quotas")}</h3>
       <p className="hint">{t("quotaHint")}</p>
+      <p className="hint">{t("bandwidthHint")}</p>
       <div className="ts-grid">
         {QUOTAS.map((key) => (
           <label key={key} className="field">{t(key)}

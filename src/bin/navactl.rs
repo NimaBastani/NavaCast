@@ -42,6 +42,9 @@ fn main() {
         "live" => live(&api, &token),
         "logs" => logs(&api, &token, &args[1..]),
         "health" => health(&api, &token),
+        "backups" => backups(&api, &token, &args[1..]),
+        "webhook" => webhook(&api, &token, &args[1..]),
+        "qualities" => qualities(&api, &token, &args[1..]),
         "help" => { help(); Ok(()) }
         other => Err(format!("unknown command {other}")),
     };
@@ -76,6 +79,9 @@ NavaCast control CLI.
   live
   logs [--limit N]
   health
+  backups list|create|restore --name FILE
+  webhook get|set --url URL [--secret SECRET] [--allow-private true|false]
+  qualities add|delete --mount ID [--bitrate BPS] [--id QUALITY]
 
 Environment: NAVA_API (default http://127.0.0.1:8088), NAVA_TOKEN.
 "#);
@@ -492,6 +498,82 @@ fn logs(api: &str, token: &str, args: &[String]) -> Result<(), String> {
     expect(code, &body)?;
     print_array(&body, &["at", "actor", "action", "detail"]);
     Ok(())
+}
+
+fn backups(api: &str, token: &str, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let (code, body) = request(api, "GET", "/api/backups", token, None, None)?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        Some("create") => {
+            let (code, body) = request(api, "POST", "/api/backups", token, Some("{}".into()), Some("application/json"))?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        Some("restore") => {
+            let name = flag(args, "--name")?;
+            if name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err("backup name was rejected".into());
+            }
+            let (code, body) = request(api, "POST", &format!("/api/backups/{name}/restore"), token, Some("{}".into()), Some("application/json"))?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        _ => Err("backups list|create|restore --name FILE".into()),
+    }
+}
+
+fn webhook(api: &str, token: &str, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("get") => {
+            let (code, body) = request(api, "GET", "/api/webhook", token, None, None)?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        Some("set") => {
+            let url = flag(args, "--url")?;
+            let mut payload = serde_json::json!({"url": url});
+            if let Some(secret) = flag_opt(args, "--secret") {
+                payload["secret"] = serde_json::Value::String(secret);
+            }
+            if let Some(allow) = flag_opt(args, "--allow-private") {
+                payload["allow_private"] = serde_json::Value::Bool(allow == "true" || allow == "1");
+            }
+            let (code, body) = request(api, "PUT", "/api/webhook", token, Some(payload.to_string()), Some("application/json"))?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        _ => Err("webhook get|set --url URL".into()),
+    }
+}
+
+fn qualities(api: &str, token: &str, args: &[String]) -> Result<(), String> {
+    let id = flag(args, "--mount")?;
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            let bitrate = flag_opt(args, "--bitrate").unwrap_or_else(|| "64000".into());
+            let payload = serde_json::json!({"bitrate": bitrate.parse::<u64>().map_err(|e| e.to_string())?});
+            let (code, body) = request(api, "POST", &format!("/api/mounts/{id}/qualities"), token, Some(payload.to_string()), Some("application/json"))?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        Some("delete") => {
+            let qid = flag(args, "--id")?;
+            let (code, body) = request(api, "DELETE", &format!("/api/mounts/{id}/qualities/{qid}"), token, None, None)?;
+            expect(code, &body)?;
+            println!("{}", body.trim());
+            Ok(())
+        }
+        _ => Err("qualities add|delete --mount ID".into()),
+    }
 }
 
 fn health(api: &str, token: &str) -> Result<(), String> {

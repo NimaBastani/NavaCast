@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -87,6 +87,26 @@ pub fn buffer_bytes(sample_rate: u32, channels: u16, buffer_ms: u64) -> usize {
     let ch = channels.max(1) as u64;
     (sr * ch * 2 * ms / 1_000).max(ch * 2) as usize
 }
+
+/// Encoded audio queued in this process for one listener. Further bytes for a
+/// listener already at this cap are dropped. The listener is not allowed to
+/// slow the encoder.
+pub const LISTENER_QUEUE_BYTES: usize = 16 * 1024;
+/// `SO_SNDBUF` requested on each Icecast listener socket. Linux may double it.
+pub const LISTENER_SNDBUF: i32 = 16 * 1024;
+/// Assumed steady-state bytes per Icecast listener: the queue cap plus the
+/// socket send buffer. Bookkeeping is a few hundred bytes on top.
+/// 50_000 × 32 KiB ≈ 1.6 GiB, plus one file descriptor each.
+/// Linux may double `SO_SNDBUF`, so a full queue can sit closer to 48 KiB.
+/// Caught-up listeners hold only the record and the kernel send buffer.
+/// The shared audio log is 64 KiB per mount. A late joiner is primed from
+/// at most 16 KiB of that log.
+pub const LISTENER_BUDGET_BYTES: usize = LISTENER_QUEUE_BYTES + LISTENER_SNDBUF as usize;
+
+const FANOUT_SHARDS: usize = 16;
+const FANOUT_WRITERS: usize = 4;
+const LISTENER_CHANNEL_SLOTS: usize = 32;
+const DEFAULT_LISTENER_IDLE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct MountSpec {
@@ -306,7 +326,7 @@ impl EngineOpts {
 
 pub struct Engine {
     mounts: Mutex<HashMap<String, Arc<Runtime>>>,
-    ips: IpCounter,
+    ips: Arc<IpCounter>,
     factory: Arc<dyn AudioFactory>,
     tracks: Arc<dyn TrackSource>,
     opts: EngineOpts,
@@ -316,12 +336,16 @@ pub struct Engine {
     stream_public_url: RwLock<String>,
     trusted: RwLock<crate::limit::Trusted>,
     relay_allow_private: Arc<AtomicBool>,
+    relay_allow_hosts: Arc<Mutex<Vec<String>>>,
     deny_relay: Arc<Mutex<Vec<std::net::SocketAddr>>>,
     source_fails: FailWindow,
+    listener_idle_ms: AtomicU64,
     recordings_root: RwLock<PathBuf>,
     record_hook: RwLock<Option<crate::record::FinishHook>>,
     recording_budgets: Mutex<HashMap<String, u64>>,
     max_recording_bytes: AtomicU64,
+    meter: Arc<Bandwidth>,
+    qualities: Mutex<HashMap<String, Arc<QualityOut>>>,
 }
 
 impl Engine {
@@ -329,7 +353,7 @@ impl Engine {
         let dummy = auth::hash_with("timing-pad", auth::HashParams::fast()).unwrap_or_default();
         Self {
             mounts: Mutex::new(HashMap::new()),
-            ips: IpCounter::new(opts.max_conns_per_ip),
+            ips: Arc::new(IpCounter::new(opts.max_conns_per_ip)),
             factory,
             tracks,
             opts,
@@ -339,12 +363,16 @@ impl Engine {
             stream_public_url: RwLock::new(String::new()),
             trusted: RwLock::new(crate::limit::Trusted::default()),
             relay_allow_private: Arc::new(AtomicBool::new(false)),
+            relay_allow_hosts: Arc::new(Mutex::new(Vec::new())),
             deny_relay: Arc::new(Mutex::new(Vec::new())),
             source_fails: FailWindow::new(8, Duration::from_secs(60)),
+            listener_idle_ms: AtomicU64::new(DEFAULT_LISTENER_IDLE.as_millis() as u64),
             recordings_root: RwLock::new(PathBuf::new()),
             record_hook: RwLock::new(None),
             recording_budgets: Mutex::new(HashMap::new()),
             max_recording_bytes: AtomicU64::new(crate::record::DEFAULT_MAX_BYTES),
+            meter: Arc::new(Bandwidth::new()),
+            qualities: Mutex::new(HashMap::new()),
         }
     }
 
@@ -353,6 +381,12 @@ impl Engine {
         for rt in self.mounts.lock().expect("mounts").values() {
             *rt.record_root.write().unwrap_or_else(|e| e.into_inner()) = path.clone();
         }
+    }
+
+    /// How long a listener socket may make no write progress before it is dropped.
+    pub fn set_listener_idle(&self, idle: Duration) {
+        let ms = idle.as_millis().clamp(1_000, 120_000) as u64;
+        self.listener_idle_ms.store(ms, Ordering::SeqCst);
     }
 
     pub fn set_recording_cap(&self, bytes: u64) {
@@ -397,9 +431,14 @@ impl Engine {
         *self.deny_relay.lock().expect("deny") = deny;
     }
 
+    pub fn set_relay_hosts(&self, hosts: Vec<String>) {
+        *self.relay_allow_hosts.lock().unwrap_or_else(|e| e.into_inner()) = hosts;
+    }
+
     pub fn relay_policy(&self) -> crate::relay::Policy {
         crate::relay::Policy {
             allow_private: self.relay_allow_private.load(Ordering::SeqCst),
+            allow_hosts: self.relay_allow_hosts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             deny: self.deny_relay.lock().expect("deny").clone(),
         }
     }
@@ -423,19 +462,34 @@ impl Engine {
     pub fn uptime_secs(&self) -> u64 { self.started.elapsed().as_secs() }
     pub fn meta_int(&self) -> usize { self.opts.meta_int }
 
-    /// Checks listener and per-IP caps without taking a slot.
+    /// Checks listener, bandwidth, and per-IP caps without taking a slot.
     pub fn listener_allowed(&self, path: &str, ip: &str) -> Result<(), Error> {
+        if let Some(q) = self.quality(path) {
+            let parent = self.mount_by_id(&q.parent_id).ok_or(Error::NotFound)?;
+            if !parent.public_stream.load(Ordering::SeqCst) {
+                return Err(Error::NotFound);
+            }
+            if !parent.open_gate.load(Ordering::SeqCst) || self.over_bandwidth(&parent) || !self.ips.would_allow(ip) || !q.fan.has_room() {
+                return Err(Error::Limit);
+            }
+            return Ok(());
+        }
         let rt = self.mount(path).ok_or(Error::NotFound)?;
         if !rt.public_stream.load(Ordering::SeqCst) {
             return Err(Error::NotFound);
         }
-        if !rt.open_gate.load(Ordering::SeqCst) {
+        if !rt.open_gate.load(Ordering::SeqCst) || self.over_bandwidth(&rt) {
             return Err(Error::Limit);
         }
         if !self.ips.would_allow(ip) || !rt.fan.has_room() {
             return Err(Error::Limit);
         }
         Ok(())
+    }
+
+    fn over_bandwidth(&self, rt: &Runtime) -> bool {
+        let account = rt.account.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.meter.blocked(&account)
     }
 
     /// Public Icecast and HLS for one mount. Turning it off drops listeners.
@@ -445,10 +499,18 @@ impl Engine {
         rt.public_stream.store(on, Ordering::SeqCst);
         if !on {
             rt.fan.kick_all();
+            let id = rt.id();
+            let extras: Vec<_> = self.qualities.lock().expect("qualities").values().filter(|q| q.parent_id == id).cloned().collect();
+            for q in extras {
+                q.fan.kick_all();
+            }
         }
     }
 
     pub fn path_public(&self, path: &str) -> bool {
+        if let Some(q) = self.quality(path) {
+            return self.mount_by_id(&q.parent_id).is_some_and(|rt| rt.public_stream.load(Ordering::SeqCst));
+        }
         self.mount(path).is_some_and(|rt| rt.public_stream.load(Ordering::SeqCst))
     }
 
@@ -483,6 +545,7 @@ impl Engine {
         }
         let root = self.recordings_root.read().expect("recordings").clone();
         let hook = self.record_hook.read().expect("record hook").clone();
+        let idle = Duration::from_millis(self.listener_idle_ms.load(Ordering::SeqCst));
         let rt = Runtime::start(
             spec,
             &self.factory,
@@ -490,14 +553,21 @@ impl Engine {
             &self.opts,
             Arc::clone(&self.halt),
             Arc::clone(&self.relay_allow_private),
+            Arc::clone(&self.relay_allow_hosts),
             Arc::clone(&self.deny_relay),
             root,
             hook,
+            Arc::clone(&self.meter),
+            idle,
         );
         g.insert(rt.path(), rt);
     }
 
     pub fn remove_path(&self, path: &str) {
+        let id = self.mount(path).map(|rt| rt.id());
+        if let Some(id) = id {
+            self.retain_qualities(&id, &std::collections::HashSet::new());
+        }
         let rt = self.mounts.lock().expect("mounts").remove(path);
         if let Some(rt) = rt {
             rt.stop_join();
@@ -506,6 +576,17 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.begin_shutdown();
+        self.stop_qualities();
+        let all: Vec<_> = self.mounts.lock().expect("mounts").drain().map(|(_, rt)| rt).collect();
+        for rt in all {
+            rt.stop_join();
+        }
+    }
+
+    /// Stop every mount without setting the process halt flag, then the caller
+    /// can start them again. Used after a backup restore.
+    pub fn drop_all_mounts(&self) {
+        self.stop_qualities();
         let all: Vec<_> = self.mounts.lock().expect("mounts").drain().map(|(_, rt)| rt).collect();
         for rt in all {
             rt.stop_join();
@@ -514,6 +595,7 @@ impl Engine {
 
     pub fn paths(&self) -> Vec<String> {
         let mut v: Vec<_> = self.mounts.lock().expect("mounts").keys().cloned().collect();
+        v.extend(self.qualities.lock().expect("qualities").keys().cloned());
         v.sort_by_key(|p| std::cmp::Reverse(p.len()));
         v
     }
@@ -743,33 +825,81 @@ impl Engine {
         if !self.ips.acquire(ip) {
             return Err(Error::Limit);
         }
-        let result = self.write_listener(path, ip, user_agent, want_meta, writer);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            if self.quality(path).is_some() {
+                self.write_quality(path, ip, user_agent, want_meta, writer)
+            } else {
+                self.write_listener(path, ip, user_agent, want_meta, writer)
+            }
+        }));
         self.ips.release(ip);
-        result
+        match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("navad: listener task on {path} panicked; the mount keeps sending");
+                Ok(())
+            }
+        }
+    }
+
+    /// Register an Icecast listener socket with the writer pool and return.
+    /// The encoder never waits on this socket.
+    pub fn serve_socket(
+        &self,
+        path: &str,
+        ip: &str,
+        user_agent: &str,
+        want_meta: bool,
+        sock: std::net::TcpStream,
+    ) -> Result<(), Error> {
+        if !self.ips.acquire(ip) {
+            return Err(Error::Limit);
+        }
+        let ips = Arc::clone(&self.ips);
+        let ip_owned = ip.to_string();
+        let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || ips.release(&ip_owned));
+        if let Some(q) = self.quality(path) {
+            let Some(parent) = self.mount_by_id(&q.parent_id) else {
+                on_drop();
+                return Err(Error::NotFound);
+            };
+            if !parent.public_stream.load(Ordering::SeqCst) || !parent.open_gate.load(Ordering::SeqCst) {
+                on_drop();
+                return Err(Error::NotFound);
+            }
+            return q.fan.attach_tcp(ip, user_agent, want_meta, self.opts.meta_int, Arc::clone(&parent.now), sock, on_drop);
+        }
+        let Some(rt) = self.mount(path) else {
+            on_drop();
+            return Err(Error::NotFound);
+        };
+        if !rt.public_stream.load(Ordering::SeqCst) || !rt.open_gate.load(Ordering::SeqCst) {
+            on_drop();
+            return Err(Error::NotFound);
+        }
+        rt.fan.attach_tcp(ip, user_agent, want_meta, self.opts.meta_int, Arc::clone(&rt.now), sock, on_drop)
     }
 
     fn write_listener(&self, path: &str, ip: &str, user_agent: &str, want_meta: bool, writer: impl Write) -> Result<(), Error> {
         let rt = self.mount(path).ok_or(Error::NotFound)?;
         let sub = rt.fan.subscribe(ip, user_agent)?;
+        let id = sub.id;
+        let _leave = FanLeave(&rt.fan, id);
         let now = Arc::clone(&rt.now);
         let mut icy = MetaWriter::new(writer, self.opts.meta_int, want_meta, move || {
-            let g = now.lock().expect("now");
+            let g = now.lock().unwrap_or_else(|e| e.into_inner());
             (g.label(), g.url.clone())
         });
-        if !sub.ring.is_empty() {
-            if let Err(e) = icy.write_audio(&sub.ring) {
-                rt.fan.remove(sub.id);
-                return client_result(e);
-            }
-        }
         loop {
             match sub.rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(chunk) => {
-                    sub.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    if let Err(e) = icy.write_audio(&chunk) {
-                        rt.fan.remove(sub.id);
+                    let n = chunk.len();
+                    let wrote = icy.write_audio(&chunk);
+                    sub.queued.fetch_sub(n, Ordering::Relaxed);
+                    if let Err(e) = wrote {
                         return client_result(e);
                     }
+                    sub.bytes.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if rt.stop.load(Ordering::SeqCst) {
@@ -779,7 +909,6 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        rt.fan.remove(sub.id);
         Ok(())
     }
 
@@ -789,6 +918,9 @@ impl Engine {
     }
 
     pub fn hls_playlist_for(&self, path: &str, base: &str) -> Option<String> {
+        if let Some(q) = self.quality(path) {
+            return Some(q.hls.lock().expect("hls").playlist_at(base, path));
+        }
         self.mount(path).map(|rt| rt.hls.lock().expect("hls").playlist_at(base, path))
     }
 
@@ -797,7 +929,164 @@ impl Engine {
         if stem.is_empty() || !stem.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        if let Some(q) = self.quality(path) {
+            return q.hls.lock().expect("hls").segment(name);
+        }
         self.mount(path)?.hls.lock().expect("hls").segment(name)
+    }
+
+    pub fn set_mount_account(&self, path: &str, user_id: &str) {
+        if let Some(rt) = self.mount(path) {
+            *rt.account.lock().unwrap_or_else(|e| e.into_inner()) = user_id.to_string();
+        }
+    }
+
+    pub fn set_user_cap(&self, user_id: &str, bps: Option<u64>, owner: bool) {
+        self.meter.set(user_id, bps, owner);
+    }
+
+    pub fn note_bandwidth(&self, user_id: &str, bytes: u64) {
+        self.meter.note(user_id, bytes);
+    }
+
+    pub fn halt_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.halt)
+    }
+
+    pub fn stream_meta(&self, path: &str) -> Option<StreamMeta> {
+        if let Some(q) = self.quality(path) {
+            let parent = self.mount_by_id(&q.parent_id)?;
+            let spec = q.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let station = parent.spec.read().unwrap_or_else(|e| e.into_inner()).station_name.clone();
+            return Some(StreamMeta { station_name: station, bitrate: spec.bitrate, encoder: spec.encoder });
+        }
+        let rt = self.mount(path)?;
+        let spec = rt.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(StreamMeta { station_name: spec.station_name, bitrate: spec.bitrate, encoder: spec.encoder })
+    }
+
+    pub fn silent_mounts(&self, watchdog: Duration) -> Vec<Silence> {
+        let arcs: Vec<_> = self.mounts.lock().expect("mounts").values().cloned().collect();
+        arcs.into_iter().filter_map(|rt| {
+            if rt.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if rt.fan.silent_for() <= watchdog {
+                return None;
+            }
+            let spec = rt.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            Some(Silence { station: spec.station_name, path: spec.path, mount_id: spec.id })
+        }).collect()
+    }
+
+    pub fn quality_failed(&self, path: &str) -> bool {
+        self.qualities.lock().expect("qualities").get(path).is_some_and(|q| q.failed.load(Ordering::SeqCst))
+    }
+
+    pub fn upsert_quality(&self, spec: QualitySpec) -> bool {
+        let parent = self.mount_by_id(&spec.mount_id);
+        let Some(parent) = parent else { return false };
+        let max = parent.spec.read().unwrap_or_else(|e| e.into_inner()).max_listeners;
+        let mut g = self.qualities.lock().expect("qualities");
+        if let Some(existing) = g.get(&spec.path) {
+            if existing.id == spec.id {
+                let prev = existing.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let changed = prev.bitrate != spec.bitrate || prev.encoder != spec.encoder;
+                *existing.spec.write().unwrap_or_else(|e| e.into_inner()) = spec;
+                if changed {
+                    existing.generation.fetch_add(1, Ordering::SeqCst);
+                }
+                return true;
+            }
+        }
+        let wanted = spec.path.clone();
+        let stale: Vec<String> = g.iter().filter(|(_, q)| q.id == spec.id || q.path() == wanted).map(|(k, _)| k.clone()).collect();
+        let mut old = Vec::new();
+        for key in stale {
+            if let Some(q) = g.remove(&key) {
+                old.push(q);
+            }
+        }
+        let idle = Duration::from_millis(self.listener_idle_ms.load(Ordering::SeqCst));
+        let q = QualityOut::start(spec, &parent, Arc::clone(&self.meter), max, idle);
+        let path = q.path();
+        g.insert(path, q);
+        drop(g);
+        for q in old {
+            q.shutdown();
+        }
+        true
+    }
+
+    pub fn retain_qualities(&self, mount_id: &str, keep: &std::collections::HashSet<String>) {
+        let mut g = self.qualities.lock().expect("qualities");
+        let drop_keys: Vec<String> = g.iter()
+            .filter(|(_, q)| q.parent_id == mount_id && !keep.contains(&q.path()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut doomed = Vec::new();
+        for key in drop_keys {
+            if let Some(q) = g.remove(&key) {
+                doomed.push(q);
+            }
+        }
+        drop(g);
+        for q in doomed {
+            q.shutdown();
+        }
+    }
+
+    fn stop_qualities(&self) {
+        let all: Vec<_> = self.qualities.lock().expect("qualities").drain().map(|(_, q)| q).collect();
+        for q in all {
+            q.shutdown();
+        }
+    }
+
+    fn quality(&self, path: &str) -> Option<Arc<QualityOut>> {
+        self.qualities.lock().expect("qualities").get(path).cloned()
+    }
+
+    fn mount_by_id(&self, id: &str) -> Option<Arc<Runtime>> {
+        self.mounts.lock().expect("mounts").values().find(|rt| rt.id() == id).cloned()
+    }
+
+    fn write_quality(&self, path: &str, ip: &str, user_agent: &str, want_meta: bool, writer: impl Write) -> Result<(), Error> {
+        let q = self.quality(path).ok_or(Error::NotFound)?;
+        let parent = self.mount_by_id(&q.parent_id).ok_or(Error::NotFound)?;
+        if !parent.public_stream.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        if !parent.open_gate.load(Ordering::SeqCst) || self.over_bandwidth(&parent) {
+            return Err(Error::Limit);
+        }
+        let sub = q.fan.subscribe(ip, user_agent)?;
+        let id = sub.id;
+        let _leave = FanLeave(&q.fan, id);
+        let now = Arc::clone(&parent.now);
+        let mut icy = MetaWriter::new(writer, self.opts.meta_int, want_meta, move || {
+            let g = now.lock().unwrap_or_else(|e| e.into_inner());
+            (g.label(), g.url.clone())
+        });
+        loop {
+            if q.stop.load(Ordering::SeqCst) || parent.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match sub.rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(chunk) => {
+                    let n = chunk.len();
+                    let wrote = icy.write_audio(&chunk);
+                    sub.queued.fetch_sub(n, Ordering::Relaxed);
+                    if let Err(e) = wrote {
+                        return client_result(e);
+                    }
+                    sub.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -810,6 +1099,196 @@ fn client_result(err: io::Error) -> Result<(), Error> {
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::TimedOut => Ok(()),
         _ => Err(Error::Io(err)),
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamMeta {
+    pub station_name: String,
+    pub bitrate: u32,
+    pub encoder: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Silence {
+    pub station: String,
+    pub path: String,
+    pub mount_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QualitySpec {
+    pub id: String,
+    pub mount_id: String,
+    pub path: String,
+    pub bitrate: u32,
+    pub encoder: String,
+}
+
+struct QualityOut {
+    id: String,
+    parent_id: String,
+    spec: RwLock<QualitySpec>,
+    stop: AtomicBool,
+    fan: Fanout,
+    hls: Mutex<Hls>,
+    failed: AtomicBool,
+    generation: AtomicU64,
+    child: Mutex<Option<crate::encoder::SharedChild>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl QualityOut {
+    fn start(spec: QualitySpec, parent: &Arc<Runtime>, meter: Arc<Bandwidth>, max_listeners: usize, idle: Duration) -> Arc<Self> {
+        let path = spec.path.clone();
+        let account = Arc::clone(&parent.account);
+        let q = Arc::new(Self {
+            id: spec.id.clone(),
+            parent_id: spec.mount_id.clone(),
+            spec: RwLock::new(spec),
+            stop: AtomicBool::new(false),
+            fan: Fanout::with_meter(max_listeners, 64 * 1024, idle, meter, account),
+            hls: Mutex::new(Hls::new(Duration::from_secs(1), 6)),
+            failed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            child: Mutex::new(None),
+            worker: Mutex::new(None),
+        });
+        let rx = parent.extra.subscribe();
+        let worker_q = Arc::clone(&q);
+        let parent = Arc::clone(parent);
+        let handle = thread::Builder::new()
+            .name(format!("quality{path}"))
+            .spawn(move || quality_loop(parent, worker_q, rx))
+            .expect("quality");
+        *q.worker.lock().expect("quality worker") = Some(handle);
+        q
+    }
+
+    fn path(&self) -> String {
+        self.spec.read().unwrap_or_else(|e| e.into_inner()).path.clone()
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            child.shutdown();
+        }
+        if let Some(handle) = self.worker.lock().expect("quality worker").take() {
+            let _ = crate::join_timeout(handle, Duration::from_secs(2));
+        }
+        self.fan.close();
+    }
+}
+
+fn quality_loop(parent: Arc<Runtime>, q: Arc<QualityOut>, rx: Receiver<PcmChunk>) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut backoff = Duration::from_millis(200);
+        while !q.stop.load(Ordering::SeqCst) && !parent.stop.load(Ordering::SeqCst) {
+            let gen = q.generation.load(Ordering::SeqCst);
+            let spec = q.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let parent_spec = parent.spec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let (sr, ch, _, _) = resolve_format(&parent_spec, parent.sample_rate, parent.channels);
+            let ends = parent.factory.encode_with(&spec.encoder, sr, ch, spec.bitrate);
+            let mut ends = match ends {
+                Ok(ends) => ends,
+                Err(_) => {
+                    q.failed.store(true, Ordering::SeqCst);
+                    eprintln!("navad: quality {} encoder failed", spec.path);
+                    if !sleep_flags(&q.stop, &parent.stop, backoff) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(4));
+                    continue;
+                }
+            };
+            q.failed.store(false, Ordering::SeqCst);
+            backoff = Duration::from_millis(200);
+            if let Some(child) = ends.child.take() {
+                *q.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+            }
+            let Some(mut input) = ends.input.take() else {
+                q.failed.store(true, Ordering::SeqCst);
+                continue;
+            };
+            let Some(mut output) = ends.output.take() else {
+                q.failed.store(true, Ordering::SeqCst);
+                continue;
+            };
+            let reader_q = Arc::clone(&q);
+            let bitrate = spec.bitrate;
+            let reader = thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    if reader_q.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match output.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = buf[..n].to_vec();
+                            reader_q.fan.broadcast(chunk.clone());
+                            let mut hls = reader_q.hls.lock().unwrap_or_else(|e| e.into_inner());
+                            hls.push(&chunk, hls::bytes_duration(n, bitrate.max(32_000)));
+                        }
+                    }
+                }
+            });
+            let mut failed = false;
+            while !q.stop.load(Ordering::SeqCst) && !parent.stop.load(Ordering::SeqCst) && q.generation.load(Ordering::SeqCst) == gen {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(frame) => {
+                        if frame.rate != sr || frame.channels != ch {
+                            failed = true;
+                            break;
+                        }
+                        if input.write_all(&frame.pcm).is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if reader.is_finished() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        drop(input);
+                        if let Some(child) = q.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            child.shutdown();
+                        }
+                        let _ = join_within(reader, Duration::from_secs(1));
+                        return;
+                    }
+                }
+            }
+            drop(input);
+            if let Some(child) = q.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                child.shutdown();
+            }
+            let _ = join_within(reader, Duration::from_secs(1));
+            if q.stop.load(Ordering::SeqCst) || parent.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if failed {
+                q.failed.store(true, Ordering::SeqCst);
+                if !sleep_flags(&q.stop, &parent.stop, backoff) {
+                    return;
+                }
+            }
+        }
+    }));
+}
+
+fn sleep_flags(a: &AtomicBool, b: &AtomicBool, total: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if a.load(Ordering::SeqCst) || b.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20).min(total.saturating_sub(start.elapsed())));
+    }
+    !a.load(Ordering::SeqCst) && !b.load(Ordering::SeqCst)
 }
 
 pub struct SourceGuard {
@@ -978,11 +1457,14 @@ struct Runtime {
     relay_live: AtomicBool,
     relay_shut: Mutex<Option<Box<dyn Fn() + Send>>>,
     relay_allow_private: Arc<AtomicBool>,
+    relay_allow_hosts: Arc<Mutex<Vec<String>>>,
     deny_relay: Arc<Mutex<Vec<std::net::SocketAddr>>>,
     capture: crate::record::Slot,
     record_root: RwLock<PathBuf>,
     record_hook: RwLock<Option<crate::record::FinishHook>>,
     tap: PcmTap,
+    extra: LossyTap,
+    account: Arc<Mutex<String>>,
     public_stream: AtomicBool,
     /// False while the account that owns this mount is disabled.
     open_gate: AtomicBool,
@@ -1034,9 +1516,12 @@ impl Runtime {
         opts: &EngineOpts,
         halt: Arc<AtomicBool>,
         relay_allow_private: Arc<AtomicBool>,
+        relay_allow_hosts: Arc<Mutex<Vec<String>>>,
         deny_relay: Arc<Mutex<Vec<std::net::SocketAddr>>>,
         record_root: PathBuf,
         record_hook: Option<crate::record::FinishHook>,
+        meter: Arc<Bandwidth>,
+        listener_idle: Duration,
     ) -> Arc<Self> {
         let (sr, ch, _, _) = resolve_format(&spec, opts.sample_rate, opts.channels);
         let cap = buffer_bytes(sr, ch, spec.buffer_ms);
@@ -1045,6 +1530,7 @@ impl Runtime {
         let fade = pcm::fade_samples(sr, Duration::from_millis(clamp_crossfade_ms(spec.crossfade_ms)));
         let mixer = Mixer::new(Arc::clone(&auto_q), Arc::clone(&live_q), ch, fade);
         let max_listeners = spec.max_listeners;
+        let account = Arc::new(Mutex::new(String::new()));
         let hls_ms = if spec.hls_segment_ms == 0 { 1_000 } else { clamp_hls_segment_ms(spec.hls_segment_ms) };
         let rt = Arc::new(Self {
             spec: RwLock::new(spec),
@@ -1060,7 +1546,7 @@ impl Runtime {
             auto_q,
             live_q,
             mixer,
-            fan: Fanout::new(max_listeners, 64 * 1024),
+            fan: Fanout::with_meter(max_listeners, 64 * 1024, listener_idle, Arc::clone(&meter), Arc::clone(&account)),
             hls: Mutex::new(Hls::new(Duration::from_millis(hls_ms), 6)),
             now: Arc::new(Mutex::new(NowPlaying::autodj())),
             history: Mutex::new(VecDeque::new()),
@@ -1076,11 +1562,14 @@ impl Runtime {
             relay_live: AtomicBool::new(false),
             relay_shut: Mutex::new(None),
             relay_allow_private,
+            relay_allow_hosts,
             deny_relay,
             capture: crate::record::Slot::new(),
             record_root: RwLock::new(record_root),
             record_hook: RwLock::new(record_hook),
             tap: PcmTap::new(),
+            extra: LossyTap::new(),
+            account,
             public_stream: AtomicBool::new(true),
             open_gate: AtomicBool::new(true),
             paused: AtomicBool::new(false),
@@ -1097,6 +1586,7 @@ impl Runtime {
     fn relay_policy(&self) -> crate::relay::Policy {
         crate::relay::Policy {
             allow_private: self.relay_allow_private.load(Ordering::SeqCst),
+            allow_hosts: self.relay_allow_hosts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             deny: self.deny_relay.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -1290,7 +1780,19 @@ impl Runtime {
 
 fn supervise(rt: Arc<Runtime>) {
     if !rt.pcm {
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| run_packet(&rt)));
+        while !rt.stop.load(Ordering::SeqCst) && !rt.halt.load(Ordering::SeqCst) {
+            let started = Instant::now();
+            let crashed = panic::catch_unwind(AssertUnwindSafe(|| run_packet(&rt))).is_err();
+            if rt.stop.load(Ordering::SeqCst) || rt.halt.load(Ordering::SeqCst) {
+                break;
+            }
+            if crashed {
+                eprintln!("navad: {} packet pump panicked; restarting", rt.path());
+            }
+            if started.elapsed() < Duration::from_millis(50) {
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
         return;
     }
     while !rt.stop.load(Ordering::SeqCst) && !rt.halt.load(Ordering::SeqCst) {
@@ -1445,7 +1947,7 @@ impl PcmSession<'_> {
             if produced != last_out {
                 last_out = produced;
                 last_out_at = Instant::now();
-            } else if sent > 0 && last_out_at.elapsed() > Duration::from_secs(4) {
+            } else if sent > 0 && last_out_at.elapsed() > Duration::from_secs(2) {
                 eprintln!("navad: encoder on {} produced no bytes; restarting the pump", rt.path());
                 break;
             }
@@ -1457,6 +1959,7 @@ impl PcmSession<'_> {
             apply_gain(&mut pcm_buf, gain);
             // TeamSpeak bots take a copy here. try_send drops a slow bot; the pump does not wait.
             rt.tap.publish(&pcm_buf, sr, ch);
+            rt.extra.publish(&pcm_buf, sr, ch);
             let Some(tx) = self.tx.as_ref() else { break };
             if !send_frame(tx, &pcm_buf, rt) {
                 if !rt.stop.load(Ordering::SeqCst) {
@@ -1484,15 +1987,15 @@ impl Drop for PcmSession<'_> {
             child.shutdown();
         }
         if let Some(handle) = self.feeder.take() {
-            join_within(handle, Duration::from_secs(2));
+            join_within(handle, Duration::from_millis(500));
         }
         if let Some(handle) = self.pump.take() {
-            join_within(handle, Duration::from_secs(2));
+            join_within(handle, Duration::from_millis(500));
         }
         self.rt.audio_run.fetch_add(1, Ordering::SeqCst);
         self.rt.auto_q.close();
         if let Some(handle) = self.autodj.take() {
-            join_within(handle, Duration::from_secs(2));
+            join_within(handle, Duration::from_millis(500));
         }
         if !self.rt.stop.load(Ordering::SeqCst) {
             self.rt.auto_q.reopen();
@@ -1544,9 +2047,9 @@ fn pump_encoded(rt: Arc<Runtime>, mut output: Box<dyn Read + Send>, out_bytes: A
         match output.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                out_bytes.fetch_add(n as u64, Ordering::SeqCst);
                 let chunk = buf[..n].to_vec();
                 rt.fan.broadcast(chunk.clone());
+                out_bytes.fetch_add(n as u64, Ordering::SeqCst);
                 rt.capture_bytes(&chunk);
                 rt.hls.lock().unwrap_or_else(|e| e.into_inner()).add_bytes(&chunk);
             }
@@ -1983,24 +2486,238 @@ fn next_auto_chunk(rt: &Runtime, cursor: &mut PacketAuto) -> Vec<u8> {
     out
 }
 
+/// How long a mount may produce no encoded bytes before it counts as silent.
+pub const WATCHDOG: Duration = Duration::from_secs(4);
+
+struct Cap {
+    bps: u64,
+    owner: bool,
+}
+
+struct Window {
+    start: Instant,
+    bytes: u64,
+}
+
+/// Bytes per second across one user's listeners. The owner is never capped.
+/// A missing cap is unlimited. Hitting the cap refuses new listeners only.
+pub struct Bandwidth {
+    caps: Mutex<HashMap<String, Cap>>,
+    windows: Mutex<HashMap<String, Window>>,
+}
+
+impl Bandwidth {
+    pub fn new() -> Self {
+        Self { caps: Mutex::new(HashMap::new()), windows: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn set(&self, user: &str, bps: Option<u64>, owner: bool) {
+        let mut caps = self.caps.lock().unwrap_or_else(|e| e.into_inner());
+        if user.is_empty() || owner {
+            caps.insert(user.to_string(), Cap { bps: 0, owner: true });
+            return;
+        }
+        match bps {
+            None => { caps.remove(user); }
+            Some(bps) => { caps.insert(user.to_string(), Cap { bps, owner: false }); }
+        }
+    }
+
+    pub fn note(&self, user: &str, n: u64) {
+        if user.is_empty() || n == 0 {
+            return;
+        }
+        {
+            let caps = self.caps.lock().unwrap_or_else(|e| e.into_inner());
+            match caps.get(user) {
+                Some(cap) if !cap.owner => {}
+                _ => return,
+            }
+        }
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = windows.entry(user.to_string()).or_insert(Window { start: Instant::now(), bytes: 0 });
+        if slot.start.elapsed() >= Duration::from_secs(1) {
+            slot.start = Instant::now();
+            slot.bytes = 0;
+        }
+        slot.bytes = slot.bytes.saturating_add(n);
+    }
+
+    pub fn blocked(&self, user: &str) -> bool {
+        if user.is_empty() {
+            return false;
+        }
+        let bps = {
+            let caps = self.caps.lock().unwrap_or_else(|e| e.into_inner());
+            match caps.get(user) {
+                Some(cap) if cap.owner => return false,
+                Some(cap) => cap.bps,
+                None => return false,
+            }
+        };
+        if bps == 0 {
+            return true;
+        }
+        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let used = windows.get(user).filter(|w| w.start.elapsed() < Duration::from_secs(1)).map(|w| w.bytes).unwrap_or(0);
+        used >= bps
+    }
+}
+
+struct FanLeave<'a>(&'a Fanout, u64);
+
+impl Drop for FanLeave<'_> {
+    fn drop(&mut self) {
+        self.0.remove(self.1);
+    }
+}
+
 struct Sub {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Arc<[u8]>>,
+    queued: Arc<AtomicUsize>,
     ip: String,
     user_agent: String,
     connected: Instant,
     bytes: Arc<AtomicU64>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    kicked: Arc<AtomicBool>,
 }
 
-struct FanInner {
-    subs: HashMap<u64, Sub>,
-    next: u64,
-    ring: Vec<u8>,
-    ring_max: usize,
-    max: usize,
-    closed: bool,
+struct AudioLog {
+    chunks: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+    max_bytes: usize,
     bytes_sent: u64,
-    peak: usize,
     last_audio: Option<Instant>,
+    closed: bool,
+}
+
+impl AudioLog {
+    fn push(&mut self, chunk: Arc<[u8]>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(chunk.len());
+        self.bytes_sent = self.bytes_sent.saturating_add(chunk.len() as u64);
+        self.last_audio = Some(Instant::now());
+        self.chunks.push_back(chunk);
+        while self.chunks.len() > 1 && self.bytes > self.max_bytes {
+            if let Some(old) = self.chunks.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
+    fn tail(&self, cap: usize) -> Vec<u8> {
+        if cap == 0 || self.chunks.is_empty() {
+            return Vec::new();
+        }
+        let mut acc = Vec::new();
+        for chunk in self.chunks.iter().rev() {
+            if acc.len() >= cap {
+                break;
+            }
+            let need = cap - acc.len();
+            if chunk.len() <= need {
+                let mut next = Vec::with_capacity(chunk.len() + acc.len());
+                next.extend_from_slice(chunk);
+                next.extend_from_slice(&acc);
+                acc = next;
+            } else {
+                let mut next = Vec::with_capacity(cap);
+                next.extend_from_slice(&chunk[chunk.len() - need..]);
+                next.extend_from_slice(&acc);
+                acc = next;
+                break;
+            }
+        }
+        acc
+    }
+}
+
+struct Shard {
+    subs: HashMap<u64, Sub>,
+}
+
+struct Wake {
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Wake {
+    fn notify(&self) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+}
+
+struct FanState {
+    log: Mutex<AudioLog>,
+    shards: Vec<Mutex<Shard>>,
+    next_id: AtomicU64,
+    alive: AtomicUsize,
+    peak: AtomicUsize,
+    max: AtomicUsize,
+    closed: AtomicBool,
+    wake: Wake,
+    tcp_tx: Vec<Mutex<Option<SyncSender<NewTcp>>>>,
+    idle: Duration,
+}
+
+struct NewTcp {
+    id: u64,
+    rx: Receiver<Arc<[u8]>>,
+    sock: std::net::TcpStream,
+    want_meta: bool,
+    meta_int: usize,
+    now: Arc<Mutex<NowPlaying>>,
+    kicked: Arc<AtomicBool>,
+    bytes: Arc<AtomicU64>,
+    queued: Arc<AtomicUsize>,
+}
+
+fn flock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl FanState {
+    fn shard_index(id: u64) -> usize {
+        (id as usize) % FANOUT_SHARDS
+    }
+
+    fn admit(&self) -> Result<u64, Error> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        let max = self.max.load(Ordering::SeqCst);
+        let n = loop {
+            let n = self.alive.load(Ordering::SeqCst);
+            if max > 0 && n >= max {
+                return Err(Error::Limit);
+            }
+            if self.alive.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                break n;
+            }
+        };
+        self.peak.fetch_max(n + 1, Ordering::Relaxed);
+        Ok(self.next_id.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn remove(&self, id: u64) -> bool {
+        let mut guard = flock(&self.shards[Self::shard_index(id)]);
+        let Some(mut sub) = guard.subs.remove(&id) else {
+            return false;
+        };
+        sub.kicked.store(true, Ordering::SeqCst);
+        self.alive.fetch_sub(1, Ordering::SeqCst);
+        let on_drop = sub.on_drop.take();
+        drop(sub);
+        drop(guard);
+        if let Some(f) = on_drop {
+            f();
+        }
+        true
+    }
 }
 
 const AUDIBLE_WINDOW: Duration = Duration::from_millis(1500);
@@ -2048,137 +2765,605 @@ impl PcmTap {
     }
 }
 
+/// Extra encoders. A full queue drops the frame and keeps the subscriber.
+/// The primary pump never waits here.
+struct LossyTap {
+    subs: Mutex<Vec<SyncSender<PcmChunk>>>,
+}
+
+impl LossyTap {
+    fn new() -> Self { Self { subs: Mutex::new(Vec::new()) } }
+
+    fn subscribe(&self) -> Receiver<PcmChunk> {
+        let (tx, rx) = mpsc::sync_channel(8);
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        rx
+    }
+
+    fn publish(&self, pcm: &[u8], rate: u32, channels: u16) {
+        if pcm.is_empty() {
+            return;
+        }
+        let frame = PcmChunk { rate, channels, pcm: pcm.to_vec() };
+        let mut g = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < g.len() {
+            match g[i].try_send(frame.clone()) {
+                Ok(()) => i += 1,
+                Err(TrySendError::Full(_)) => i += 1,
+                Err(TrySendError::Disconnected(_)) => { g.swap_remove(i); }
+            }
+        }
+    }
+}
+
 struct Fanout {
-    inner: Mutex<FanInner>,
+    state: Arc<FanState>,
+    writers: Mutex<Vec<JoinHandle<()>>>,
     started: Instant,
+    meter: Arc<Bandwidth>,
+    account: Arc<Mutex<String>>,
 }
 
 struct Subscription {
     id: u64,
-    rx: Receiver<Vec<u8>>,
-    ring: Vec<u8>,
+    rx: Receiver<Arc<[u8]>>,
     bytes: Arc<AtomicU64>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Fanout {
-    fn new(max: usize, ring_max: usize) -> Self {
-        Self {
-            inner: Mutex::new(FanInner {
-                subs: HashMap::new(),
-                next: 0,
-                ring: Vec::new(),
-                ring_max,
-                max,
-                closed: false,
+    #[cfg(test)]
+    fn new(max: usize, ring_max: usize, idle: Duration) -> Self {
+        Self::with_meter(max, ring_max, idle, Arc::new(Bandwidth::new()), Arc::new(Mutex::new(String::new())))
+    }
+
+    fn with_meter(
+        max: usize,
+        ring_max: usize,
+        idle: Duration,
+        meter: Arc<Bandwidth>,
+        account: Arc<Mutex<String>>,
+    ) -> Self {
+        let idle = if idle.is_zero() { DEFAULT_LISTENER_IDLE } else { idle };
+        let mut tcp_tx = Vec::with_capacity(FANOUT_WRITERS);
+        let mut tcp_rx = Vec::with_capacity(FANOUT_WRITERS);
+        for _ in 0..FANOUT_WRITERS {
+            let (tx, rx) = mpsc::sync_channel(256);
+            tcp_tx.push(Mutex::new(Some(tx)));
+            tcp_rx.push(rx);
+        }
+        let state = Arc::new(FanState {
+            log: Mutex::new(AudioLog {
+                chunks: VecDeque::new(),
+                bytes: 0,
+                max_bytes: ring_max,
                 bytes_sent: 0,
-                peak: 0,
                 last_audio: None,
+                closed: false,
             }),
+            shards: (0..FANOUT_SHARDS).map(|_| Mutex::new(Shard { subs: HashMap::new() })).collect(),
+            next_id: AtomicU64::new(0),
+            alive: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            max: AtomicUsize::new(max),
+            closed: AtomicBool::new(false),
+            wake: Wake { lock: Mutex::new(()), cv: Condvar::new() },
+            tcp_tx,
+            idle,
+        });
+        let mut writers = Vec::with_capacity(FANOUT_WRITERS);
+        for rx in tcp_rx {
+            let state_w = Arc::clone(&state);
+            match thread::Builder::new().name("fan-write".into()).spawn(move || writer_loop(rx, state_w)) {
+                Ok(handle) => writers.push(handle),
+                Err(err) => eprintln!("navad: listener writer failed to start: {err}"),
+            }
+        }
+        Self {
+            state,
+            writers: Mutex::new(writers),
             started: Instant::now(),
+            meter,
+            account,
         }
     }
 
     fn set_max(&self, max: usize) {
-        self.inner.lock().expect("fan").max = max;
+        self.state.max.store(max, Ordering::SeqCst);
     }
 
     fn has_room(&self) -> bool {
-        let g = self.inner.lock().expect("fan");
-        !g.closed && (g.max == 0 || g.subs.len() < g.max)
+        if self.state.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let max = self.state.max.load(Ordering::SeqCst);
+        max == 0 || self.state.alive.load(Ordering::SeqCst) < max
     }
 
     fn subscribe(&self, ip: &str, user_agent: &str) -> Result<Subscription, Error> {
-        let (tx, rx) = mpsc::sync_channel(24);
-        let bytes = Arc::new(AtomicU64::new(0));
-        let mut g = self.inner.lock().expect("fan");
-        if g.closed {
-            return Err(Error::NotFound);
-        }
-        if g.max > 0 && g.subs.len() >= g.max {
+        let (id, rx, bytes, queued) = self.insert_listener(ip, user_agent, None)?;
+        Ok(Subscription { id, rx, bytes, queued })
+    }
+
+    fn attach_tcp(
+        &self,
+        ip: &str,
+        user_agent: &str,
+        want_meta: bool,
+        meta_int: usize,
+        now: Arc<Mutex<NowPlaying>>,
+        sock: std::net::TcpStream,
+        on_drop: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), Error> {
+        prepare_listener_socket(&sock);
+        let (id, rx, bytes, queued, kicked) = {
+            let (id, rx, bytes, queued) = self.insert_listener(ip, user_agent, Some(on_drop))?;
+            let kicked = {
+                let g = flock(&self.state.shards[FanState::shard_index(id)]);
+                g.subs.get(&id).map(|s| Arc::clone(&s.kicked)).unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+            };
+            (id, rx, bytes, queued, kicked)
+        };
+        let job = NewTcp {
+            id,
+            rx,
+            sock,
+            want_meta,
+            meta_int: meta_int.max(1),
+            now,
+            kicked,
+            bytes,
+            queued,
+        };
+        let slot = (id as usize) % FANOUT_WRITERS;
+        let accepted = flock(&self.state.tcp_tx[slot]).as_ref().is_some_and(|tx| tx.try_send(job).is_ok());
+        if !accepted {
+            self.state.remove(id);
             return Err(Error::Limit);
         }
-        g.next += 1;
-        let id = g.next;
-        let ring = g.ring.clone();
-        g.subs.insert(id, Sub {
+        self.state.wake.notify();
+        Ok(())
+    }
+
+    fn insert_listener(
+        &self,
+        ip: &str,
+        user_agent: &str,
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(u64, Receiver<Arc<[u8]>>, Arc<AtomicU64>, Arc<AtomicUsize>), Error> {
+        let account = self.account.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.meter.blocked(&account) {
+            if let Some(f) = on_drop { f(); }
+            return Err(Error::Limit);
+        }
+        let id = match self.state.admit() {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(f) = on_drop { f(); }
+                return Err(err);
+            }
+        };
+        let (tx, rx) = mpsc::sync_channel(LISTENER_CHANNEL_SLOTS);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let burst = {
+            let log = flock(&self.state.log);
+            let cap = if log.max_bytes == 0 { 0 } else { LISTENER_QUEUE_BYTES.min(log.max_bytes) };
+            log.tail(cap)
+        };
+        prime_queue(&tx, &queued, burst);
+        let sub = Sub {
             tx,
-            ip: ip.into(),
+            queued: Arc::clone(&queued),
+            ip: ip.to_string(),
             user_agent: clean_agent(user_agent),
             connected: Instant::now(),
             bytes: Arc::clone(&bytes),
-        });
-        if g.subs.len() > g.peak {
-            g.peak = g.subs.len();
+            on_drop,
+            kicked: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let mut g = flock(&self.state.shards[FanState::shard_index(id)]);
+            if self.state.closed.load(Ordering::SeqCst) {
+                let mut sub = sub;
+                let on_drop = sub.on_drop.take();
+                drop(sub);
+                drop(g);
+                self.state.alive.fetch_sub(1, Ordering::SeqCst);
+                if let Some(f) = on_drop { f(); }
+                return Err(Error::NotFound);
+            }
+            g.subs.insert(id, sub);
         }
-        Ok(Subscription { id, rx, ring, bytes })
+        Ok((id, rx, bytes, queued))
     }
 
     fn remove(&self, id: u64) {
-        self.inner.lock().expect("fan").subs.remove(&id);
+        self.state.remove(id);
     }
 
+    /// Publish one chunk. Never waits on a listener. A subscriber already
+    /// holding [`LISTENER_QUEUE_BYTES`] misses this chunk and stays connected.
     fn broadcast(&self, chunk: Vec<u8>) {
-        let mut g = self.inner.lock().expect("fan");
-        if g.closed {
+        if chunk.is_empty() || self.state.closed.load(Ordering::Relaxed) {
             return;
         }
-        g.bytes_sent = g.bytes_sent.saturating_add(chunk.len() as u64);
-        if !chunk.is_empty() {
-            g.last_audio = Some(Instant::now());
+        let arc: Arc<[u8]> = Arc::from(chunk);
+        {
+            let mut log = flock(&self.state.log);
+            if log.closed {
+                return;
+            }
+            log.push(Arc::clone(&arc));
         }
-        g.ring.extend_from_slice(&chunk);
-        if g.ring.len() > g.ring_max {
-            let extra = g.ring.len() - g.ring_max;
-            g.ring.drain(..extra);
-        }
-        let mut dead = Vec::new();
-        for (id, sub) in g.subs.iter() {
-            if sub.tx.try_send(chunk.clone()).is_err() {
-                dead.push(*id);
+        let len = arc.len();
+        let mut delivered = 0usize;
+        for shard in &self.state.shards {
+            let mut dead = Vec::new();
+            {
+                let g = flock(shard);
+                for (id, sub) in g.subs.iter() {
+                    if sub.kicked.load(Ordering::Relaxed) {
+                        dead.push(*id);
+                        continue;
+                    }
+                    let q = sub.queued.load(Ordering::Relaxed);
+                    if q.saturating_add(len) > LISTENER_QUEUE_BYTES {
+                        continue;
+                    }
+                    sub.queued.fetch_add(len, Ordering::Relaxed);
+                    match sub.tx.try_send(Arc::clone(&arc)) {
+                        Ok(()) => { delivered += 1; }
+                        Err(TrySendError::Full(_)) => {
+                            sub.queued.fetch_sub(len, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            sub.queued.fetch_sub(len, Ordering::Relaxed);
+                            dead.push(*id);
+                        }
+                    }
+                }
+            }
+            for id in dead {
+                self.state.remove(id);
             }
         }
-        for id in dead {
-            g.subs.remove(&id);
+        if delivered > 0 {
+            let account = self.account.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.meter.note(&account, (len as u64).saturating_mul(delivered as u64));
         }
+        self.state.wake.notify();
     }
 
     fn close(&self) {
-        let mut g = self.inner.lock().expect("fan");
-        g.closed = true;
-        g.subs.clear();
+        if self.state.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut log = flock(&self.state.log);
+            log.closed = true;
+        }
+        self.kick_all();
+        for slot in &self.state.tcp_tx {
+            *flock(slot) = None;
+        }
+        self.state.wake.notify();
+        for handle in flock(&self.writers).drain(..) {
+            join_within(handle, Duration::from_millis(500));
+        }
     }
 
     fn list(&self) -> Vec<ListenerRow> {
-        let g = self.inner.lock().expect("fan");
-        let mut rows: Vec<_> = g.subs.iter().map(|(id, sub)| ListenerRow {
-            id: *id,
-            ip: mask_ip(&sub.ip),
-            connected_ms: sub.connected.elapsed().as_millis() as u64,
-            bytes: sub.bytes.load(Ordering::Relaxed),
-            user_agent: sub.user_agent.clone(),
-        }).collect();
+        let mut rows = Vec::new();
+        for shard in &self.state.shards {
+            let g = flock(shard);
+            for (id, sub) in g.subs.iter() {
+                rows.push(ListenerRow {
+                    id: *id,
+                    ip: mask_ip(&sub.ip),
+                    connected_ms: sub.connected.elapsed().as_millis() as u64,
+                    bytes: sub.bytes.load(Ordering::Relaxed),
+                    user_agent: sub.user_agent.clone(),
+                });
+            }
+        }
         rows.sort_by_key(|r| r.id);
         rows
     }
 
     fn kick(&self, id: u64) -> bool {
-        self.inner.lock().expect("fan").subs.remove(&id).is_some()
+        let removed = self.state.remove(id);
+        if removed {
+            self.state.wake.notify();
+        }
+        removed
     }
 
     fn kick_all(&self) -> usize {
-        let mut g = self.inner.lock().expect("fan");
-        let n = g.subs.len();
-        g.subs.clear();
+        let mut n = 0;
+        let mut drops = Vec::new();
+        for shard in &self.state.shards {
+            let mut g = flock(shard);
+            n += g.subs.len();
+            for (_, mut sub) in g.subs.drain() {
+                sub.kicked.store(true, Ordering::SeqCst);
+                self.state.alive.fetch_sub(1, Ordering::SeqCst);
+                if let Some(f) = sub.on_drop.take() {
+                    drops.push(f);
+                }
+            }
+        }
+        for f in drops {
+            f();
+        }
+        self.state.wake.notify();
         n
     }
 
-    fn bytes_sent(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).bytes_sent }
-    fn peak(&self) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).peak }
+    fn bytes_sent(&self) -> u64 {
+        flock(&self.state.log).bytes_sent
+    }
+
+    fn peak(&self) -> usize {
+        self.state.peak.load(Ordering::Relaxed)
+    }
 
     fn audible(&self, window: Duration) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.last_audio.is_some_and(|t| t.elapsed() <= window)
+        flock(&self.state.log).last_audio.is_some_and(|t| t.elapsed() <= window)
     }
+
+    fn silent_for(&self) -> Duration {
+        let log = flock(&self.state.log);
+        match log.last_audio {
+            Some(at) => at.elapsed(),
+            None => self.started.elapsed(),
+        }
+    }
+}
+
+impl Drop for Fanout {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn prime_queue(tx: &SyncSender<Arc<[u8]>>, queued: &AtomicUsize, burst: Vec<u8>) {
+    if burst.is_empty() {
+        return;
+    }
+    let n = burst.len();
+    queued.fetch_add(n, Ordering::Relaxed);
+    if tx.try_send(Arc::<[u8]>::from(burst)).is_err() {
+        queued.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+struct MetaSend {
+    enabled: bool,
+    meta_int: usize,
+    sent: usize,
+    now: Arc<Mutex<NowPlaying>>,
+}
+
+impl MetaSend {
+    fn expand(&mut self, audio: &[u8]) -> Vec<u8> {
+        if !self.enabled || audio.is_empty() {
+            return audio.to_vec();
+        }
+        let meta_int = self.meta_int.max(1);
+        let mut out = Vec::with_capacity(audio.len() + 32);
+        let mut data = audio;
+        while !data.is_empty() {
+            let space = meta_int - self.sent;
+            let n = data.len().min(space);
+            out.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            self.sent += n;
+            if self.sent == meta_int {
+                let (title, url) = {
+                    let g = self.now.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.label(), g.url.clone())
+                };
+                let payload = crate::icy::format_meta(&title, &url);
+                let blocks = (payload.len() / 16).min(255) as u8;
+                out.push(blocks);
+                out.extend_from_slice(&payload[..blocks as usize * 16]);
+                self.sent = 0;
+            }
+        }
+        out
+    }
+}
+
+struct TcpLive {
+    id: u64,
+    rx: Receiver<Arc<[u8]>>,
+    sock: std::net::TcpStream,
+    kicked: Arc<AtomicBool>,
+    bytes: Arc<AtomicU64>,
+    queued: Arc<AtomicUsize>,
+    meta: MetaSend,
+    direct: Option<Arc<[u8]>>,
+    direct_off: usize,
+    direct_audio: usize,
+    pending: Vec<u8>,
+    pending_off: usize,
+    pending_audio: usize,
+    progress: Option<Instant>,
+}
+
+impl TcpLive {
+    fn new(job: NewTcp) -> Self {
+        Self {
+            id: job.id,
+            rx: job.rx,
+            sock: job.sock,
+            kicked: job.kicked,
+            bytes: job.bytes,
+            queued: job.queued,
+            meta: MetaSend {
+                enabled: job.want_meta,
+                meta_int: job.meta_int.max(1),
+                sent: 0,
+                now: job.now,
+            },
+            direct: None,
+            direct_off: 0,
+            direct_audio: 0,
+            pending: Vec::new(),
+            pending_off: 0,
+            pending_audio: 0,
+            progress: None,
+        }
+    }
+
+    /// Ok(true) when a chunk was pulled or some bytes were written.
+    fn pump(&mut self, idle: Duration) -> Result<bool, ()> {
+        if self.kicked.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        if self.direct.is_none() && self.pending_off >= self.pending.len() {
+            match self.rx.try_recv() {
+                Ok(chunk) => {
+                    let audio = chunk.len();
+                    if self.progress.is_none() {
+                        self.progress = Some(Instant::now());
+                    }
+                    if self.meta.enabled {
+                        self.pending = self.meta.expand(&chunk);
+                        self.pending_off = 0;
+                        self.pending_audio = audio;
+                    } else {
+                        self.direct = Some(chunk);
+                        self.direct_off = 0;
+                        self.direct_audio = audio;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(()),
+            }
+        }
+        let write_result = if let Some(chunk) = self.direct.clone() {
+            self.sock.write(&chunk[self.direct_off..])
+        } else if self.pending_off < self.pending.len() {
+            self.sock.write(&self.pending[self.pending_off..])
+        } else {
+            return Ok(false);
+        };
+        match write_result {
+            Ok(0) => Err(()),
+            Ok(n) => {
+                self.progress = Some(Instant::now());
+                if self.direct.is_some() {
+                    self.direct_off += n;
+                    let done = self.direct.as_ref().is_some_and(|c| self.direct_off >= c.len());
+                    if done {
+                        let audio = self.direct_audio;
+                        self.direct = None;
+                        self.queued.fetch_sub(audio, Ordering::Relaxed);
+                        self.bytes.fetch_add(audio as u64, Ordering::Relaxed);
+                    }
+                    return Ok(true);
+                } else {
+                    self.pending_off += n;
+                    if self.pending_off >= self.pending.len() {
+                        let audio = self.pending_audio;
+                        self.pending.clear();
+                        self.pending_off = 0;
+                        self.queued.fetch_sub(audio, Ordering::Relaxed);
+                        self.bytes.fetch_add(audio as u64, Ordering::Relaxed);
+                    }
+                    return Ok(true);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if self.progress.is_some_and(|t| t.elapsed() > idle) {
+                    Err(())
+                } else {
+                    Ok(false)
+                }
+            }
+            Err(_) => Err(()),
+        }
+    }
+}
+
+fn writer_loop(rx: Receiver<NewTcp>, state: Arc<FanState>) {
+    let idle = state.idle;
+    let mut clients: Vec<TcpLive> = Vec::new();
+    let mut sender_gone = false;
+    loop {
+        if state.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(job) => clients.push(TcpLive::new(job)),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    sender_gone = true;
+                    break;
+                }
+            }
+        }
+        let mut i = 0;
+        let mut busy = false;
+        while i < clients.len() {
+            let id = clients[i].id;
+            let step = panic::catch_unwind(AssertUnwindSafe(|| clients[i].pump(idle)));
+            match step {
+                Ok(Ok(did)) => {
+                    busy |= did;
+                    i += 1;
+                }
+                _ => {
+                    state.remove(id);
+                    clients.swap_remove(i);
+                }
+            }
+        }
+        if state.closed.load(Ordering::SeqCst) || sender_gone {
+            break;
+        }
+        if busy {
+            continue;
+        }
+        let guard = state.wake.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = state.wake.cv.wait_timeout(guard, Duration::from_millis(25));
+    }
+    for client in clients {
+        state.remove(client.id);
+    }
+}
+
+fn prepare_listener_socket(sock: &std::net::TcpStream) {
+    let _ = sock.set_nonblocking(true);
+    let _ = sock.set_nodelay(true);
+    set_sndbuf(sock, LISTENER_SNDBUF);
+}
+
+fn set_sndbuf(sock: &std::net::TcpStream, bytes: i32) {
+    #[cfg(unix)]
+    unsafe {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(sock);
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &bytes as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i32, optlen: i32) -> i32;
+        }
+        let _ = setsockopt(sock.as_raw_socket() as usize, 0xffff, 0x1001, &bytes, std::mem::size_of::<i32>() as i32);
+    }
+
 }
 
 pub fn mask_ip(ip: &str) -> String {
@@ -2204,7 +3389,7 @@ fn clean_agent(ua: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::IdentityFactory;
+    use crate::encoder::{AudioFactory, IdentityFactory};
     use std::io::{Read, Write};
 
     #[test]
@@ -2230,20 +3415,24 @@ mod tests {
 
     #[test]
     fn two_listeners_get_the_same_bytes() {
-        let fan = Fanout::new(8, 1024);
+        let fan = Fanout::new(8, 1024, Duration::from_secs(15));
         let a = fan.subscribe("a", "ua").unwrap();
         let b = fan.subscribe("b", "ua").unwrap();
         fan.broadcast(b"abc".to_vec());
         fan.broadcast(b"def".to_vec());
-        assert_eq!(a.rx.recv().unwrap(), b"abc");
-        assert_eq!(b.rx.recv().unwrap(), b"abc");
-        assert_eq!(a.rx.recv().unwrap(), b"def");
-        assert_eq!(b.rx.recv().unwrap(), b"def");
+        assert_eq!(&a.rx.recv().unwrap()[..], b"abc");
+        assert_eq!(&b.rx.recv().unwrap()[..], b"abc");
+        assert_eq!(&a.rx.recv().unwrap()[..], b"def");
+        assert_eq!(&b.rx.recv().unwrap()[..], b"def");
+        a.queued.fetch_sub(3, Ordering::Relaxed);
+        a.queued.fetch_sub(3, Ordering::Relaxed);
+        b.queued.fetch_sub(3, Ordering::Relaxed);
+        b.queued.fetch_sub(3, Ordering::Relaxed);
     }
 
     #[test]
     fn listener_cap() {
-        let fan = Fanout::new(1, 1024);
+        let fan = Fanout::new(1, 1024, Duration::from_secs(15));
         let _a = fan.subscribe("a", "ua").unwrap();
         assert!(matches!(fan.subscribe("b", "ua"), Err(Error::Limit)));
     }
@@ -3081,5 +4270,331 @@ mod tests {
         assert!(open_media(&media, &rec, &media.join("ok").join("track")).is_ok());
         assert!(open_media(&media, &rec, &rec.join("mount").join("a.mp3")).is_ok());
         assert!(open_media(&media, &rec, &dir.join("secret")).is_err());
+    }
+
+    #[test]
+    fn user_over_the_bandwidth_cap_is_refused() {
+        let dir = std::env::temp_dir().join(format!("radio-bw-{}", uniq_test()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = EngineOpts {
+            sample_rate: 44_100, channels: 2, frame: Duration::from_millis(20), fade: Duration::from_millis(20),
+            meta_int: 800, max_conns_per_ip: 8, media_root: dir.clone(), fast: true,
+        };
+        let engine = Engine::new(Arc::new(IdentityFactory), Arc::new(NoTracks), opts);
+        let hash = auth::hash_with("secret-pass", auth::HashParams::fast()).unwrap();
+        engine.upsert(MountSpec {
+            id: "m1".into(), station_id: "s1".into(), station_name: "Night".into(), genre: String::new(),
+            path: "/live".into(), source_user: "source".into(), pass_hash: hash, format: "mp3".into(),
+            bitrate: 128_000, max_listeners: 4, max_bitrate: 320_000, allow_takeover: false,
+            crossfade_ms: 20, autodj: true, shuffle: false, repeat: RepeatMode::All,
+            jingle_every: 0, jingle_media_id: None, intro_media_id: None, gain_db: 0.0,
+            sample_rate: 0, channels: 0, buffer_ms: 0, hls_segment_ms: 0,
+            encoder: "native".into(), relay_url: String::new(),
+        });
+        engine.set_mount_account("/live", "ada");
+        engine.set_user_cap("ada", Some(1000), false);
+        assert!(engine.listener_allowed("/live", "203.0.113.8").is_ok());
+        engine.note_bandwidth("ada", 1000);
+        let err = engine.listener_allowed("/live", "203.0.113.9").unwrap_err();
+        assert!(matches!(err, Error::Limit), "{err}");
+
+        engine.set_mount_account("/live", "owner");
+        engine.set_user_cap("owner", Some(1), true);
+        engine.note_bandwidth("owner", 50_000);
+        assert!(engine.listener_allowed("/live", "203.0.113.8").is_ok(), "the owner is uncapped");
+
+        let meter = Arc::new(Bandwidth::new());
+        meter.set("ada", Some(100), false);
+        let account = Arc::new(Mutex::new("ada".into()));
+        let fan = Fanout::with_meter(4, 4096, Duration::from_secs(15), Arc::clone(&meter), Arc::clone(&account));
+        let existing = fan.subscribe("203.0.113.1", "player").unwrap();
+        fan.broadcast(vec![7u8; 100]);
+        let first = existing.rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(first.len(), 100);
+        assert!(meter.blocked("ada"));
+        assert!(fan.subscribe("203.0.113.2", "player").is_err(), "a new listener over the cap was accepted");
+        fan.broadcast(b"WHOLE-CHUNK".to_vec());
+        let second = existing.rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert_eq!(&second[..], b"WHOLE-CHUNK", "an existing listener was cut mid-chunk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct BoomFactory;
+    impl AudioFactory for BoomFactory {
+        fn pcm(&self) -> bool { true }
+        fn encode(&self, sample_rate: u32, channels: u16, bitrate: u32) -> io::Result<crate::encoder::EncodeEnds> {
+            IdentityFactory.encode(sample_rate, channels, bitrate)
+        }
+        fn encode_with(&self, kind: &str, sample_rate: u32, channels: u16, bitrate: u32) -> io::Result<crate::encoder::EncodeEnds> {
+            if kind == "missing-encoder" {
+                Err(io::Error::new(io::ErrorKind::Other, "encoder failed"))
+            } else {
+                IdentityFactory.encode(sample_rate, channels, bitrate)
+            }
+        }
+        fn decode(&self, input: Box<dyn Read + Send>, _: &str, _: u32, _: u16) -> io::Result<Box<dyn Read + Send>> {
+            Ok(input)
+        }
+    }
+
+    struct BoomWrite;
+    impl Write for BoomWrite {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("listener boom");
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn a_panicking_listener_does_not_stop_the_mount() {
+        let dir = std::env::temp_dir().join(format!("radio-boom-{}", uniq_test()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = Arc::new(Engine::new(Arc::new(IdentityFactory), Arc::new(NoTracks), fast_opts(dir)));
+        let hash = auth::hash_with("secret-pass", auth::HashParams::fast()).unwrap();
+        engine.upsert(test_mount(hash));
+        let got = Arc::new(AtomicU64::new(0));
+        let eng = Arc::clone(&engine);
+        let counter = Arc::clone(&got);
+        thread::spawn(move || {
+            let _ = eng.serve_listener("/live", "203.0.113.9", "steady", false, CountWrite(counter));
+        });
+        let eng = Arc::clone(&engine);
+        let boom_done = thread::spawn(move || {
+            let _ = eng.serve_listener("/live", "203.0.113.10", "boom", false, BoomWrite);
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && got.load(Ordering::Relaxed) == 0 {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(got.load(Ordering::Relaxed) > 0, "steady listener heard nothing");
+        boom_done.join().expect("panicking listener escaped its task");
+        let heard = got.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(80));
+        let st = &engine.status()[0];
+        assert!(st.playing, "a listener panic stopped the mount");
+        assert!(st.bytes_sent > 0);
+        assert!(got.load(Ordering::Relaxed) > heard, "the other listener went silent");
+        engine.shutdown();
+    }
+
+    struct FanPace {
+        subscribers: usize,
+        slow: usize,
+        fast: usize,
+        ticks: u32,
+        frame_ms: u128,
+        elapsed_ms: u128,
+        late: u32,
+        max_broadcast_us: u128,
+        p50_broadcast_us: u128,
+        fast_min: usize,
+    }
+
+    fn measure_fanout(subscribers: usize, fast_n: usize, ticks: u32, frame: Duration) -> FanPace {
+        let fast_n = fast_n.min(subscribers).max(1);
+        let slow_n = subscribers - fast_n;
+        let fan = Fanout::new(0, 64, Duration::from_secs(15));
+        let mut slow = Vec::with_capacity(slow_n);
+        for i in 0..slow_n {
+            slow.push(fan.subscribe(&format!("s{i}"), "slow").unwrap());
+        }
+        let filler = vec![9u8; 1024];
+        for _ in 0..24 {
+            fan.broadcast(filler.clone());
+        }
+        let mut fast = Vec::with_capacity(fast_n);
+        for i in 0..fast_n {
+            fast.push(fan.subscribe(&format!("f{i}"), "fast").unwrap());
+        }
+        for sub in &fast {
+            while let Ok(chunk) = sub.rx.try_recv() {
+                sub.queued.fetch_sub(chunk.len(), Ordering::Relaxed);
+            }
+        }
+        let (count_tx, count_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for sub in fast {
+            let tx = count_tx.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(thread::spawn(move || {
+                let mut got = 0usize;
+                loop {
+                    match sub.rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(chunk) => {
+                            sub.queued.fetch_sub(chunk.len(), Ordering::Relaxed);
+                            got += 1;
+                        }
+                        Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                while let Ok(chunk) = sub.rx.try_recv() {
+                    sub.queued.fetch_sub(chunk.len(), Ordering::Relaxed);
+                    got += 1;
+                }
+                let _ = tx.send(got);
+            }));
+        }
+        drop(count_tx);
+        let chunk = vec![3u8; 1024];
+        let mut samples = Vec::with_capacity(ticks as usize);
+        let mut late = 0u32;
+        let start = Instant::now();
+        for i in 0..ticks {
+            let deadline = start + frame * i;
+            let now = Instant::now();
+            if now > deadline {
+                if now.duration_since(deadline) > frame {
+                    late += 1;
+                }
+            } else {
+                thread::sleep(deadline - now);
+            }
+            let t0 = Instant::now();
+            fan.broadcast(chunk.clone());
+            let took = t0.elapsed();
+            samples.push(took.as_micros());
+            if took > frame {
+                late += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let mut fast_min = usize::MAX;
+        let mut reports = 0usize;
+        while let Ok(got) = count_rx.try_recv() {
+            fast_min = fast_min.min(got);
+            reports += 1;
+        }
+        if reports < fast_n {
+            fast_min = 0;
+        }
+        samples.sort_unstable();
+        let p50 = samples.get(samples.len() / 2).copied().unwrap_or(0);
+        let max_us = samples.iter().copied().max().unwrap_or(0);
+        assert!(fan.list().len() >= slow_n, "slow subscribers were disconnected");
+        drop(slow);
+        drop(fan);
+        FanPace {
+            subscribers,
+            slow: slow_n,
+            fast: fast_n,
+            ticks,
+            frame_ms: frame.as_millis(),
+            elapsed_ms: elapsed.as_millis(),
+            late,
+            max_broadcast_us: max_us,
+            p50_broadcast_us: p50,
+            fast_min,
+        }
+    }
+
+    #[test]
+    fn slow_extra_encoder_does_not_stall_the_primary() {
+        let tap = LossyTap::new();
+        let rx = tap.subscribe();
+        let frame = [0u8, 1, 2, 3];
+        for _ in 0..8 {
+            tap.publish(&frame, 44_100, 2);
+        }
+        let started = Instant::now();
+        for _ in 0..200 {
+            tap.publish(&frame, 44_100, 2);
+        }
+        assert!(started.elapsed() < Duration::from_millis(50), "a full extra encoder stalled the pump");
+        while rx.try_recv().is_ok() {}
+        tap.publish(&[9, 9], 44_100, 2);
+        let got = rx.recv_timeout(Duration::from_millis(50)).unwrap();
+        assert_eq!(got.pcm, vec![9, 9]);
+
+        let dir = std::env::temp_dir().join(format!("radio-q-{}", uniq_test()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = EngineOpts {
+            sample_rate: 44_100, channels: 2, frame: Duration::from_millis(20), fade: Duration::from_millis(20),
+            meta_int: 800, max_conns_per_ip: 4, media_root: dir.clone(), fast: true,
+        };
+        let engine = Engine::new(Arc::new(BoomFactory), Arc::new(NoTracks), opts);
+        let hash = auth::hash_with("secret-pass", auth::HashParams::fast()).unwrap();
+        engine.upsert(MountSpec {
+            id: "m1".into(), station_id: "s1".into(), station_name: "Night".into(), genre: String::new(),
+            path: "/live".into(), source_user: "source".into(), pass_hash: hash, format: "mp3".into(),
+            bitrate: 128_000, max_listeners: 4, max_bitrate: 320_000, allow_takeover: false,
+            crossfade_ms: 20, autodj: true, shuffle: false, repeat: RepeatMode::All,
+            jingle_every: 0, jingle_media_id: None, intro_media_id: None, gain_db: 0.0,
+            sample_rate: 0, channels: 0, buffer_ms: 0, hls_segment_ms: 0,
+            encoder: "native".into(), relay_url: String::new(),
+        });
+        assert!(engine.upsert_quality(QualitySpec {
+            id: "q-bad".into(), mount_id: "m1".into(), path: "/live-64".into(), bitrate: 64_000, encoder: "missing-encoder".into(),
+        }));
+        assert!(engine.upsert_quality(QualitySpec {
+            id: "q-ok".into(), mount_id: "m1".into(), path: "/live-96".into(), bitrate: 96_000, encoder: "native".into(),
+        }));
+        let start = Instant::now();
+        let mut playing = false;
+        while start.elapsed() < Duration::from_secs(2) {
+            if engine.status().first().is_some_and(|row| row.playing && row.bytes_sent > 0) {
+                playing = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(playing, "the primary stopped because an extra quality failed");
+        let mut failed = false;
+        let wait = Instant::now();
+        while wait.elapsed() < Duration::from_secs(2) {
+            if engine.quality_failed("/live-64") {
+                failed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(failed, "the broken extra quality was not marked failed");
+        assert!(engine.status()[0].playing);
+        assert!(engine.paths().iter().any(|p| p == "/live-96"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_subscribers_do_not_stall_broadcast() {
+        let pace = measure_fanout(400, 8, 30, Duration::from_millis(5));
+        assert!(pace.fast_min + 1 >= pace.ticks as usize, "fast listeners missed audio: got {} of {}", pace.fast_min, pace.ticks);
+        assert!(pace.late <= 2, "broadcast missed the frame {} times (max {}us)", pace.late, pace.max_broadcast_us);
+        let budget = pace.frame_ms * pace.ticks as u128 + 400;
+        assert!(pace.elapsed_ms < budget, "pace stretched to {}ms", pace.elapsed_ms);
+    }
+
+    #[test]
+    #[ignore]
+    fn fanout_load_when_most_subscribers_are_slow() {
+        // In-process subscribers, not TCP. Host file descriptors, NIC, and
+        // bandwidth are not part of this measurement.
+        let sizes = [1_024usize, 4_096, 8_192, 16_384, 32_768, 50_000];
+        let mut misses = Vec::new();
+        for n in sizes {
+            let pace = measure_fanout(n, 8, 40, Duration::from_millis(20));
+            eprintln!(
+                "fanout subscribers={} slow={} fast={} ticks={} frame_ms={} elapsed_ms={} late={} p50_us={} max_us={} fast_min={} budget_bytes={}",
+                pace.subscribers, pace.slow, pace.fast, pace.ticks, pace.frame_ms, pace.elapsed_ms,
+                pace.late, pace.p50_broadcast_us, pace.max_broadcast_us, pace.fast_min, LISTENER_BUDGET_BYTES,
+            );
+            if pace.fast_min + 2 < pace.ticks as usize {
+                misses.push(format!("fast listeners missed audio at {n}: got {}", pace.fast_min));
+            }
+            if pace.max_broadcast_us >= 20_000 {
+                misses.push(format!(
+                    "broadcast slower than a 20ms frame at {n}: {}us",
+                    pace.max_broadcast_us
+                ));
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("; "));
     }
 }

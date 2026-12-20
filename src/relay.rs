@@ -14,13 +14,17 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
+    /// Test switch. Production leaves this false and lists hosts instead.
     pub allow_private: bool,
+    /// Hostnames or addresses the admin opted in. A private, link-local, or
+    /// loopback target is reachable only when its host or address is listed.
+    pub allow_hosts: Vec<String>,
     pub deny: Vec<SocketAddr>,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { allow_private: false, deny: Vec::new() }
+        Self { allow_private: false, allow_hosts: Vec::new(), deny: Vec::new() }
     }
 }
 
@@ -200,7 +204,7 @@ fn resolve(parts: &Parts) -> Result<Vec<SocketAddr>, Error> {
 fn ensure_targets(parts: &Parts, addrs: &[SocketAddr], policy: &Policy) -> Result<Vec<SocketAddr>, Error> {
     let mut allowed = Vec::new();
     for addr in addrs {
-        if !policy.allow_private && is_blocked_ip(addr.ip()) {
+        if is_blocked_ip(addr.ip()) && !host_opted_in(&parts.host, Some(addr.ip()), policy) {
             return Err(Error::Invalid("relay address is private, link-local, or loopback".into()));
         }
         if policy.deny.iter().any(|d| d.ip() == addr.ip() && d.port() == addr.port()) {
@@ -208,14 +212,115 @@ fn ensure_targets(parts: &Parts, addrs: &[SocketAddr], policy: &Policy) -> Resul
         }
         allowed.push(*addr);
     }
-    let _ = parts;
     if allowed.is_empty() {
         return Err(Error::Invalid("relay address was rejected".into()));
     }
     Ok(allowed)
 }
 
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// True when this host or address was listed, or the test-only blanket flag is on.
+pub fn host_opted_in(host: &str, ip: Option<IpAddr>, policy: &Policy) -> bool {
+    if policy.allow_private {
+        return true;
+    }
+    let host = normalize_host(host);
+    let ip_s = ip.map(|ip| ip.to_string().to_ascii_lowercase());
+    policy.allow_hosts.iter().any(|raw| {
+        let listed = normalize_host(raw);
+        !listed.is_empty() && (listed == host || ip_s.as_deref() == Some(listed.as_str()))
+    })
+}
+
+/// Reject a saved host before it is stored. Literals and localhost are checked
+/// here. A name that later resolves to a private address is checked again on connect.
+pub fn screen_host(host: &str, policy: &Policy) -> Result<(), Error> {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 253 {
+        return Err(Error::Invalid("host is invalid".into()));
+    }
+    if host_opted_in(host, None, policy) {
+        return Ok(());
+    }
+    if blocked_name(host) {
+        return Err(Error::Invalid("host is private, link-local, or loopback".into()));
+    }
+    if let Some(ip) = parse_ip_literal(host) {
+        if is_internal_ip(ip) {
+            return Err(Error::Invalid("host is private, link-local, or loopback".into()));
+        }
+    }
+    Ok(())
+}
+
+/// The address about to be dialed. Call this with the same `SocketAddr` the socket uses.
+pub fn allow_resolved(host: &str, addr: SocketAddr, policy: &Policy) -> Result<(), Error> {
+    if policy.deny.iter().any(|d| d.ip() == addr.ip() && d.port() == addr.port()) {
+        return Err(Error::Invalid("outbound target is closed".into()));
+    }
+    if is_internal_ip(addr.ip()) && !host_opted_in(host, Some(addr.ip()), policy) {
+        return Err(Error::Invalid("host is private, link-local, or loopback".into()));
+    }
+    Ok(())
+}
+
+fn blocked_name(host: &str) -> bool {
+    let host = normalize_host(host);
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata.google.internal"
+        || host.ends_with(".metadata.google.internal")
+}
+
+/// Decimal, hex, octal, and short inet_aton forms, plus IPv6 literals.
+pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let host = host.trim().trim_matches(['[', ']']);
+    if host.contains(':') {
+        return host.parse::<IpAddr>().ok();
+    }
+    parse_ipv4_literal(host).map(IpAddr::V4)
+}
+
+fn parse_part(part: &str) -> Option<u32> {
+    if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(rest, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit()) {
+        return u32::from_str_radix(part, 8).ok();
+    }
+    if part.chars().all(|c| c.is_ascii_digit()) {
+        return part.parse().ok();
+    }
+    None
+}
+
+fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
+    if !host.contains('.') {
+        return Some(Ipv4Addr::from(parse_part(host)?));
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(2..=4).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let nums: Vec<u32> = parts.iter().map(|p| parse_part(p)).collect::<Option<_>>()?;
+    let bits = match nums.as_slice() {
+        [a, b, c, d] if *a <= 255 && *b <= 255 && *c <= 255 && *d <= 255 => (*a << 24) | (*b << 16) | (*c << 8) | *d,
+        [a, b, c] if *a <= 255 && *b <= 255 && *c <= 0xffff => (*a << 24) | (*b << 16) | *c,
+        [a, b] if *a <= 255 && *b <= 0xff_ffff => (*a << 24) | *b,
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(bits))
+}
+
+/// Loopback, link-local, private, and the aliases that resolve to them.
+/// Documentation ranges are not included; relays block those in [`is_blocked_ip`].
+pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             v.is_private()
@@ -223,17 +328,76 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v.is_link_local()
                 || v.is_broadcast()
                 || v.is_unspecified()
-                || v.is_documentation()
                 || v.is_multicast()
                 || is_cgnat(v)
                 || v.octets()[0] == 0
+                || is_benchmark(v)
+                || is_ietf_proto(v)
+                || v.octets()[0] >= 240
         }
         IpAddr::V6(v) => {
-            if let Some(v4) = v.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
+            if let Some(v4) = embedded_v4(v) {
+                return is_internal_ip(IpAddr::V4(v4));
             }
-            v.is_loopback() || v.is_unspecified() || v.is_multicast() || is_ula(v) || is_v6_link_local(v)
+            v.is_loopback() || v.is_unspecified() || v.is_multicast() || is_ula(v) || is_v6_link_local(v) || is_v6_site_local(v)
         }
+    }
+}
+
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    if is_internal_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v) => v.is_documentation(),
+        IpAddr::V6(v) => {
+            if let Some(v4) = embedded_v4(v) {
+                return v4.is_documentation();
+            }
+            is_v6_doc(v)
+        }
+    }
+}
+
+fn embedded_v4(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    if let Some(v4) = v4_compat(v) {
+        return Some(v4);
+    }
+    if let Some(v4) = sixto4(v) {
+        return Some(v4);
+    }
+    nat64(v)
+}
+
+fn v4_compat(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    if v.to_ipv4_mapped().is_some() {
+        return None;
+    }
+    let s = v.segments();
+    if s[0] | s[1] | s[2] | s[3] | s[4] | s[5] != 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    if ip.is_unspecified() { None } else { Some(ip) }
+}
+
+fn sixto4(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v.segments();
+    if s[0] != 0x2002 {
+        return None;
+    }
+    Some(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8))
+}
+
+fn nat64(v: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v.segments();
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        Some(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+    } else {
+        None
     }
 }
 
@@ -248,6 +412,25 @@ fn is_ula(v: Ipv6Addr) -> bool {
 
 fn is_v6_link_local(v: Ipv6Addr) -> bool {
     (v.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_v6_site_local(v: Ipv6Addr) -> bool {
+    (v.segments()[0] & 0xffc0) == 0xfec0
+}
+
+fn is_v6_doc(v: Ipv6Addr) -> bool {
+    let s = v.segments();
+    s[0] == 0x2001 && s[1] == 0x0db8
+}
+
+fn is_benchmark(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+fn is_ietf_proto(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    o[0] == 192 && o[1] == 0 && o[2] == 0
 }
 
 fn dial(parts: &Parts, addr: SocketAddr) -> io::Result<Conn> {
@@ -292,12 +475,22 @@ fn install_ring() {
     });
 }
 
-fn read_response(mut conn: Conn, parts: &Parts, policy: &Policy, depth: u8) -> Result<Pull, Error> {
-    let req = format!(
+/// The relay request. It has no proxy field; the import proxy is not applied here.
+pub fn request_bytes(url: &str) -> Result<String, Error> {
+    let parts = parse_url(url)?;
+    Ok(request_text(&parts))
+}
+
+fn request_text(parts: &Parts) -> String {
+    format!(
         "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: navad\r\nIcy-MetaData: 1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         parts.path,
         host_header(parts),
-    );
+    )
+}
+
+fn read_response(mut conn: Conn, parts: &Parts, policy: &Policy, depth: u8) -> Result<Pull, Error> {
+    let req = request_text(parts);
     conn.io.write_all(req.as_bytes()).map_err(|e| Error::Invalid(format!("relay request failed: {e}")))?;
     let (status, headers, rest) = read_head(&mut conn.io).map_err(|e| Error::Invalid(format!("relay response failed: {e}")))?;
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -447,7 +640,7 @@ mod tests {
     #[test]
     fn bad_scheme_and_private_and_admin_are_rejected() {
         let closed = Policy::default();
-        let open = Policy { allow_private: true, deny: vec!["127.0.0.1:8088".parse().unwrap()] };
+        let open = Policy { allow_private: true, allow_hosts: Vec::new(), deny: vec!["127.0.0.1:8088".parse().unwrap()] };
         assert!(validate("file:///tmp/a.mp3", &closed).is_err());
         assert!(validate("ftp://example.com/a", &closed).is_err());
         assert!(validate("/etc/passwd", &closed).is_err());
@@ -462,6 +655,37 @@ mod tests {
         assert!(validate("http://93.184.216.34/live", &closed).is_ok());
         assert!(validate("https://93.184.216.34/stream", &closed).is_ok());
         assert!(validate("http://127.0.0.1:9/track.mp3", &open).is_ok());
+        assert!(validate("http://2130706433/live", &closed).is_err());
+        assert!(validate("http://0x7f000001/live", &closed).is_err());
+        assert!(validate("http://0177.0.0.1/live", &closed).is_err());
+        assert!(validate("http://127.1/live", &closed).is_err());
+        assert!(validate("http://[::ffff:127.0.0.1]/live", &closed).is_err());
+        assert!(validate("http://[::7f00:1]/live", &closed).is_err());
+        assert!(validate("http://[2002:7f00:1::]/live", &closed).is_err());
+        assert!(validate("http://[64:ff9b::7f00:1]/live", &closed).is_err());
+        assert!(validate("http://198.18.0.1/live", &closed).is_err());
+        assert!(validate("http://0.1.2.3/live", &closed).is_err());
+        let picked = Policy { allow_private: false, allow_hosts: vec!["10.1.2.3".into()], deny: Vec::new() };
+        assert!(validate("http://10.1.2.3/live", &picked).is_ok());
+        assert!(validate("http://192.168.1.5/live", &picked).is_err());
+        assert!(validate("http://127.0.0.1/live", &picked).is_err());
+        let listed_admin = Policy {
+            allow_private: false,
+            allow_hosts: vec!["127.0.0.1".into()],
+            deny: vec!["127.0.0.1:8088".parse().unwrap()],
+        };
+        assert!(validate("http://127.0.0.1:9/live", &listed_admin).is_ok());
+        assert!(validate("http://127.0.0.1:8088/live", &listed_admin).is_err());
+        assert!(screen_host("192.0.2.1", &closed).is_ok());
+        assert!(screen_host("127.0.0.1", &closed).is_err());
+        assert!(screen_host("10.1.2.3", &closed).is_err());
+        assert!(screen_host("localhost", &closed).is_err());
+        assert!(screen_host("2130706433", &closed).is_err());
+        assert!(screen_host("169.254.169.254", &closed).is_err());
+        assert!(screen_host("10.1.2.3", &picked).is_ok());
+        let loopback: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert!(allow_resolved("example.test", loopback, &closed).is_err());
+        assert!(allow_resolved("10.1.2.3", "10.1.2.3:9".parse().unwrap(), &picked).is_ok());
     }
 
     fn local_http(body: Vec<u8>) -> std::net::SocketAddr {
@@ -492,7 +716,7 @@ mod tests {
     #[test]
     fn relay_body_starts_after_the_headers() {
         let addr = local_http(b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nBODYDATA".to_vec());
-        let policy = Policy { allow_private: true, deny: Vec::new() };
+        let policy = Policy { allow_private: true, allow_hosts: Vec::new(), deny: Vec::new() };
         let mut pull = open(&format!("http://{addr}/live"), &policy).unwrap();
         let mut buf = String::new();
         pull.reader.read_to_string(&mut buf).unwrap();
@@ -509,7 +733,7 @@ mod tests {
             resp
         };
         let addr = local_http(huge);
-        let policy = Policy { allow_private: true, deny: Vec::new() };
+        let policy = Policy { allow_private: true, allow_hosts: Vec::new(), deny: Vec::new() };
         let err = match open(&format!("http://{addr}/live"), &policy) {
             Err(err) => err,
             Ok(_) => panic!("oversized relay headers were accepted"),
@@ -518,7 +742,7 @@ mod tests {
 
         let admin: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
         let hop = local_http(b"HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:9/live\r\nContent-Length: 0\r\n\r\n".to_vec());
-        let policy = Policy { allow_private: true, deny: vec![admin] };
+        let policy = Policy { allow_private: true, allow_hosts: Vec::new(), deny: vec![admin] };
         let err = match open(&format!("http://{hop}/live"), &policy) {
             Err(err) => err,
             Ok(_) => panic!("redirect onto the admin port was accepted"),
@@ -554,10 +778,26 @@ mod tests {
                 }
             }
         });
-        let err = match open(&format!("http://{loop_addr}/live"), &Policy { allow_private: true, deny: Vec::new() }) {
+        let err = match open(&format!("http://{loop_addr}/live"), &Policy { allow_private: true, allow_hosts: Vec::new(), deny: Vec::new() }) {
             Err(err) => err,
             Ok(_) => panic!("redirect loop was accepted"),
         };
         assert!(err.to_string().contains("too many"), "{err}");
+
+        let hop = local_http(b"HTTP/1.0 302 Found\r\nLocation: http://10.1.2.3/live\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let listed = Policy { allow_private: false, allow_hosts: vec![hop.ip().to_string()], deny: Vec::new() };
+        let err = match open(&format!("http://{hop}/live"), &listed) {
+            Err(err) => err,
+            Ok(_) => panic!("redirect from an allowed host onto a private address was accepted"),
+        };
+        assert!(err.to_string().contains("private"), "{err}");
+
+        let decimal = local_http(b"HTTP/1.0 302 Found\r\nLocation: http://167838211/live\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let decimal_policy = Policy { allow_private: false, allow_hosts: vec![decimal.ip().to_string()], deny: Vec::new() };
+        let err = match open(&format!("http://{decimal}/live"), &decimal_policy) {
+            Err(err) => err,
+            Ok(_) => panic!("redirect onto a decimal loopback address was accepted"),
+        };
+        assert!(err.to_string().contains("private") || err.to_string().contains("loopback"), "{err}");
     }
 }

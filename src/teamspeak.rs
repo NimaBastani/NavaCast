@@ -375,6 +375,7 @@ impl TeamSpeak {
         let mut row = blank_output();
         row.user_id = user_id.to_string();
         apply_body(&self.hub.store, &mut row, body, true)?;
+        crate::relay::screen_host(&row.host, &self.hub.engine.relay_policy())?;
         self.hub.store.insert_output(&row)?;
         self.hub.spawn(row.clone());
         self.hub.remember(&row);
@@ -385,6 +386,7 @@ impl TeamSpeak {
         let mut row = self.hub.store.output(id)?.ok_or(Error::NotFound)?;
         let previous = row.clone();
         apply_body(&self.hub.store, &mut row, body, false)?;
+        crate::relay::screen_host(&row.host, &self.hub.engine.relay_policy())?;
         let reconnect = connect_changed(&previous, &row);
         self.hub.store.save_output(&row)?;
         if let Some(bot) = self.hub.bots.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() {
@@ -600,6 +602,9 @@ fn bot_thread(hub: Arc<Hub>, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                     // The next loop would otherwise paint this as merely disconnected.
                     shared.set_status("error", shown, String::new());
                     shared.note(if shown == "failed password" { "failed password" } else { "dropped" });
+                    if shown != "failed password" {
+                        signal_drop(&hub, &shared);
+                    }
                     eprintln!("navad: teamspeak {} {}: {safe}", clip_log(&cfg.nickname), clip_log(&cfg.host));
                     shared.park(&stop, Duration::from_secs(3600));
                     continue;
@@ -607,6 +612,9 @@ fn bot_thread(hub: Arc<Hub>, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                 if cfg.enabled {
                     shared.set_status("error", shown, String::new());
                     shared.note(if shown == "failed password" { "failed password" } else { "dropped" });
+                    if shown != "failed password" {
+                        signal_drop(&hub, &shared);
+                    }
                     eprintln!("navad: teamspeak {} {}: {safe}", clip_log(&cfg.nickname), clip_log(&cfg.host));
                     shared.park(&stop, backoff);
                     backoff = (backoff * 2).min(Duration::from_secs(20));
@@ -616,6 +624,7 @@ fn bot_thread(hub: Arc<Hub>, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                 shared.linked.store(false, Ordering::SeqCst);
                 shared.set_status("error", "the bot stopped", String::new());
                 shared.note("dropped");
+                signal_drop(&hub, &shared);
                 eprintln!("navad: teamspeak bot stopped");
                 shared.park(&stop, Duration::from_secs(2));
             }
@@ -631,6 +640,7 @@ fn run_session(hub: &Hub, shared: &Arc<Shared>, stop: &Arc<AtomicBool>, gen: u64
     // DNS runs on its own short-lived thread and is abandoned on timeout.
     // Nothing above this point holds the database or the mount map.
     let addr = resolve_with_timeout(&cfg.host, cfg.voice_port)?;
+    crate::relay::allow_resolved(&cfg.host, addr, &hub.engine.relay_policy()).map_err(|err| err.to_string())?;
     if stop.load(Ordering::SeqCst) || shared.generation.load(Ordering::SeqCst) != gen {
         return Ok(());
     }
@@ -666,7 +676,9 @@ fn run_session(hub: &Hub, shared: &Arc<Shared>, stop: &Arc<AtomicBool>, gen: u64
     let engine = Arc::clone(&hub.engine);
     let root = hub.media_root.clone();
     let audio = thread::Builder::new().name("ts-audio".into()).spawn(move || {
-        audio_thread(audio_shared, engine, root, tx, audio_flag);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            audio_thread(audio_shared, engine, root, tx, audio_flag);
+        }));
     }).map_err(|_| "could not start the audio thread".to_string())?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -759,6 +771,12 @@ enum Tick {
     Pulse,
 }
 
+fn signal_drop(hub: &Hub, shared: &Shared) {
+    let cfg = shared.cfg.read().unwrap_or_else(|e| e.into_inner());
+    let station = hub.store.station(&cfg.station_id).ok().flatten().map(|row| row.name).unwrap_or_default();
+    crate::webhook::bot_dropped(&station, &cfg.nickname);
+}
+
 fn on_event(hub: &Hub, con: &mut Connection, shared: &Shared, item: StreamItem, cfg: &Cfg) -> Option<String> {
     match item {
         StreamItem::BookEvents(events) => {
@@ -793,6 +811,7 @@ fn on_event(hub: &Hub, con: &mut Connection, shared: &Shared, item: StreamItem, 
         StreamItem::DisconnectedTemporarily(_) => {
             shared.linked.store(false, Ordering::SeqCst);
             shared.note("dropped");
+            signal_drop(hub, shared);
             if !cfg.auto_reconnect {
                 return Some("dropped".into());
             }

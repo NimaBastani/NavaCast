@@ -1,0 +1,139 @@
+NavaCast for 64-bit Ubuntu
+==========================
+
+This folder contains navad (the server), navactl (the control CLI),
+yt-dlp, ffmpeg, navacast.service, and navad.example.json (a sample
+configuration with no passwords).
+
+yt-dlp is the official standalone Linux binary. ffmpeg is a static
+linux64 build. Neither one is a pip or apt package. Leave them in this
+folder, next to navad. Do not install yt-dlp or ffmpeg separately.
+
+navad and navactl are static-pie binaries. They do not need libgcc or
+libssl on the server.
+
+NavaCast is released under the MIT License. The LICENSE file in the source
+tree is the full text. The ffmpeg binary in this folder is the GPL build
+from https://johnvansickle.com/ffmpeg/ (ffmpeg 7.0.2-static).
+
+1. Copy navad.example.json to navad.json. Edit listen addresses and public
+   URLs for this machine. Leave passwords out of the file.
+
+2. Start the server from this folder:
+
+     ./navad --config navad.json
+
+   The first start creates the owner and prints the username, password,
+   and API token once. Store them. They are not shown again. That account
+   stays the owner.
+
+   To choose the first account yourself, set NAVA_ADMIN_USER and
+   NAVA_ADMIN_PASSWORD in the environment before that first start. The
+   password must be at least 8 characters. Do not put either value in
+   navad.json.
+
+3. Ports in the sample:
+
+     127.0.0.1:8088   dashboard, control API, and the listener page
+     0.0.0.0:8000     audio and HLS only
+
+   Open http://127.0.0.1:8088 for the dashboard. The listener page is
+   http://127.0.0.1:8088/#/listen/SLUG (or the public listen address).
+   The stream port does not serve the dashboard, the control API, or the
+   listener page. Leave 8088 on 127.0.0.1 unless you mean to publish it.
+
+4. navactl reads NAVA_API (default http://127.0.0.1:8088) and NAVA_TOKEN.
+   Set NAVA_TOKEN to the token printed at first start.
+
+     export NAVA_API=http://127.0.0.1:8088
+     export NAVA_TOKEN=the-token-from-first-start
+     ./navactl health
+
+5. yt-dlp and ffmpeg are already in this folder. When the yt-dlp path on
+   the Library page is empty, navad runs the yt-dlp beside it before
+   anything on PATH. When a mount uses the ffmpeg encoder, navad runs the
+   ffmpeg beside it before PATH. If you set an explicit path, that path
+   is used and these copies are left alone.
+
+   Keep the executable bit on yt-dlp and ffmpeg (chmod +x yt-dlp ffmpeg
+   if a copy dropped it). The native MP3 encoder and the Opus encoder are
+   linked into navad. They do not need ffmpeg. A new mount uses ffmpeg
+   when this folder's ffmpeg runs, and native MP3 otherwise.
+
+6. YouTube cookies. This server has no browser. On the Library page, under
+   YouTube cookies, set a cookies file and leave the browser empty. The
+   file is a Netscape cookies.txt on this machine, for example
+   /opt/navacast/youtube-cookies.txt. It must already exist and be a
+   regular file before an import starts. navad does not read it. The path
+   is passed to yt-dlp on every call in that job, including a Spotify
+   search. The page shows that a file is set. It does not show the path
+   or the file contents. If YouTube asks for a sign-in, the track row
+   says: YouTube asked for a sign-in. Set a cookies file.
+
+7. Large audiences. Before a full mount, raise the open-file limit or the
+   accept loop stops when the process runs out of descriptors. For about
+   50,000 listeners:
+
+     ulimit -n 65536
+
+   A systemd unit wants LimitNOFILE=65536. Also set net.core.somaxconn to
+   at least 4096 so the listen backlog in navad.example.json is that deep.
+   A new mount still defaults to 100 listeners. Set that mount's max
+   listeners to 0 or at least 50000. Do not publish the control port.
+
+8. Start on boot with the included navacast.service. One service is
+   enough. The radio, AutoDJ, and the TeamSpeak bots all run inside
+   navad. Do not add a second unit for the bots.
+
+   Extract this archive so the directory name stays navacast-ubuntu-x64.
+   The unit below expects that folder at /opt/navacast/navacast-ubuntu-x64.
+   If you extract it somewhere else, change WorkingDirectory and
+   ExecStart together so both still point at that folder. ExecStart is
+   that folder's navad, the same program as ./navad.
+
+     sudo mkdir -p /opt/navacast
+     sudo tar -C /opt/navacast -xzf navacast-ubuntu-x64.tar.gz
+     sudo cp /opt/navacast/navacast-ubuntu-x64/navad.example.json /opt/navacast/navacast-ubuntu-x64/navad.json
+
+   Edit navad.json for this machine. Leave the dashboard on
+   127.0.0.1:8088. The unit does not open any other port.
+
+   Copy navacast.service to /etc/systemd/system/navacast.service. Set
+   User= to the account that owns the files. The file ships with
+   User=navacast. Change that name if a different account owns the
+   folder. If you keep User=navacast and that account is not on the
+   machine yet:
+
+     sudo useradd --system --user-group --home-dir /opt/navacast/navacast-ubuntu-x64 --shell /usr/sbin/nologin navacast
+
+   That account needs to read the binaries and write the data directory
+   created next to them. Give it the folder (use your account if you
+   changed User=):
+
+     sudo chown -R navacast:navacast /opt/navacast/navacast-ubuntu-x64
+
+   Then:
+
+     sudo cp /opt/navacast/navacast-ubuntu-x64/navacast.service /etc/systemd/system/navacast.service
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now navacast.service
+
+   The unit is After=network-online.target, Restart=on-failure,
+   RestartSec=3, and LimitNOFILE=65536. WorkingDirectory is
+   /opt/navacast/navacast-ubuntu-x64. ExecStart runs ./navad there
+   (--config navad.json). yt-dlp and ffmpeg stay beside navad.
+
+   The first start prints the owner username, password, and token to the
+   journal. Read them once, then store them. They are not shown again.
+
+     journalctl -u navacast.service -n 80 --no-pager
+
+   To choose that first account yourself, set NAVA_ADMIN_USER and
+   NAVA_ADMIN_PASSWORD in a drop-in before the first start. The password
+   must be at least 8 characters. Do not put either value in navad.json.
+
+     sudo systemctl edit navacast.service
+
+   Stop the service with systemctl stop navacast.service. That stops the
+   radio and the TeamSpeak bots together, because they are the same
+   process.

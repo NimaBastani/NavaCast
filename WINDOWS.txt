@@ -31,8 +31,9 @@ tree is the full text.
    Set NAVA_TOKEN to the token printed at first start.
 
 5. The native MP3 encoder and the Opus encoder are linked into navad.exe.
-   The ffmpeg encoder needs ffmpeg.exe on PATH. A new mount uses ffmpeg when
-   that program is installed, and native MP3 otherwise.
+   The ffmpeg encoder uses ffmpeg.exe beside navad.exe, then ffmpeg.exe on
+   PATH. A new mount uses ffmpeg when that program is found, and native MP3
+   otherwise.
 
 6. Recordings are files under the data directory (data\recordings). Download them
    from the control API while signed in. They are not served from the stream port.
@@ -66,6 +67,96 @@ tree is the full text.
     have. A user token acts as one user and cannot exceed that user's
     permissions or quotas. Revoke or expiry makes the token dead immediately.
     A disabled user's tokens stop working. The server stores only a hash.
+
+11. Backup. The Backups tab is for the owner. Back up now writes one archive of
+    the database and the library under the data directory. One also runs every
+    night. Restore replaces the database and the library only. A bad or
+    truncated archive is rejected and the live files stay. Passwords in the
+    archive are already hashes. The archive name has no secret in it.
+
+12. Webhook. On the same tab, the owner sets one http or https URL and a
+    signing secret. A mount that stays silent, or a TeamSpeak bot that drops,
+    POSTs a small JSON event. The secret is not shown again and is not written
+    to the log. Private, loopback, and link-local addresses are rejected unless
+    "allow a private webhook address" is on. Redirects are checked again.
+
+13. Listener page. Open http://127.0.0.1:8088/#/listen/SLUG (or the public
+    listen address). It shows the station, now playing, cover art when the
+    current file has any, and a play button for the public mount. It is not
+    the stream port. If that station's public radio is off, the page says so
+    and does not play. There are no admin controls and no tokens on that page.
+
+14. Bandwidth. On a user's quotas, Bandwidth cap is bytes per second for that
+    user's listeners combined. Leave it blank for unlimited. When the cap is
+    hit, new listeners to that user's mounts are refused. People already
+    listening are not cut mid-stream. The owner is uncapped.
+
+15. Qualities. On a mount, add another bitrate of the same program, for
+    example 64 and 128. The listener page lists them and the player uses the
+    one the person picks. They are not separate playlists. If an extra quality
+    fails, the others keep going.
+
+16. YouTube, SoundCloud, and Spotify. On the Library page, paste a YouTube
+    video, a YouTube playlist, a music.youtube.com link, a soundcloud.com
+    track or set, or a public open.spotify.com track, album, or playlist,
+    then choose Start import. Put one URL on each line, or one playlist
+    link. Pick the station playlist, or name a new one. yt-dlp downloads
+    the audio into that station's
+    library. Each item tries YouTube first. If that item fails, the same
+    title and artist are searched on SoundCloud. A failed item does not stop
+    the rest. The row names the source that worked. A SoundCloud set shows
+    the same progress as a YouTube playlist. Spotify is not ripped: NavaCast
+    reads the public title and artist, finds
+    each track on YouTube, and downloads that audio. A track with no match is
+    skipped. The page shows how many items there are, which one is
+    downloading, and an error for each item. The tracks are normal library
+    files. Playlists and AutoDJ can use them.
+    When the yt-dlp path is empty, navad uses yt-dlp.exe beside navad.exe,
+    then yt-dlp.exe on PATH. A path set in the import proxy form is used as
+    given. If yt-dlp is missing, the page says so.
+
+17. Import proxy. The owner sets this on the Library page, in English or
+    Persian. Choose off, or HTTP, HTTPS, or SOCKS5, then host, port, and an
+    optional username and password. The password is stored and is not shown
+    again. The proxy is used only for yt-dlp and for the Spotify title
+    request. Icecast, HLS, TeamSpeak, and the rest of NavaCast do not use it.
+    A bad proxy fails that import. The desk keeps working. Another user's
+    import is not listed.
+
+18. YouTube cookies. On that same Library form, under YouTube cookies, the
+    owner sets a cookies file path, or a browser (chrome, edge, firefox, or
+    brave) when no file is set. On a server with no browser, leave the
+    browser empty and use the file. The file must exist before an import
+    starts. It is passed to every yt-dlp call in that job, including a
+    Spotify search. The page shows that a file is set. It does not show the
+    path or the file contents. If YouTube asks for a sign-in, the track row
+    says: YouTube asked for a sign-in. Set a cookies file.
+
+19. Large audiences. One mount is built to keep sending when tens of thousands
+    of Icecast listeners are connected, as long as this machine can hold the
+    sockets. Each listener is budgeted at about 32 KiB (16 KiB of queued audio
+    in the process and a 16 KiB socket send buffer) plus one file descriptor.
+    50,000 listeners are on the order of 1.6 GiB of buffers and 50,000 sockets,
+    before NIC bandwidth. Linux may reserve twice the send buffer you set, so
+    plan closer to 48 KiB per listener if every queue is full. A slow listener
+    misses chunks once that queue is full, and is disconnected if the socket
+    makes no progress for the idle timeout. The others, and the encoder, keep
+    going.
+
+    navad.example.json sets listen_backlog to 4096, idle_timeout_sec to 15,
+    and max_conns_per_ip to 16. A new mount still defaults to 100 listeners;
+    set that mount's max listeners to 0 (no cap) or at least 50000. Leave the
+    control port on 127.0.0.1. On Linux also set net.core.somaxconn to at
+    least 4096 so the listen backlog is actually that deep.
+
+    On Linux, raise the open-file limit before starting navad, or the accept
+    loop will fail once the process hits nofile. For about 50,000 listeners:
+
+        ulimit -n 65536
+
+    A systemd unit wants LimitNOFILE=65536 (or higher if several mounts are
+    full). Windows does not use nofile; the practical caps there are memory,
+    the socket handle table, and the NIC. Do not publish the control port.
 
 These binaries are 64-bit (PE32+). The GNU runtime is linked in, so they do
 not need a separate copy of libgcc or libwinpthread.

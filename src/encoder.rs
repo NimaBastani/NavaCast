@@ -1,6 +1,7 @@
 //! Encoder boundary. Each mount chooses `ffmpeg`, in-process `native` MP3, or in-process `opus`.
 //!
-//! `FfmpegFactory` shells out to ffmpeg. `RouterFactory` is what `navad` uses:
+//! `FfmpegFactory` shells out to ffmpeg beside this executable, then on `PATH`.
+//! `RouterFactory` is what `navad` uses:
 //! libmp3lame or libopus inside the process, or ffmpeg when that mount asks
 //! for it. `IdentityFactory` copies PCM and is what the tests use.
 //! `PassthroughFactory` reports `pcm() == false` so the engine switches
@@ -32,6 +33,16 @@ struct ChildSlot {
 }
 
 static CHILDREN: Mutex<Vec<Weak<ChildSlot>>> = Mutex::new(Vec::new());
+
+/// Lib tests share one process. An engine shutdown kills every ffmpeg child,
+/// which races the encoder test. This lock is test-only and is not on the audio pump.
+#[cfg(test)]
+static FFMPEG_TEST: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn ffmpeg_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    FFMPEG_TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A ffmpeg process that shutdown can kill without waiting on the thread that owns it.
 pub struct SharedChild {
@@ -81,6 +92,8 @@ fn reap_slot(slot: &ChildSlot) {
 
 /// Kill every ffmpeg process this server started. Safe to call from the signal path.
 pub fn kill_all() {
+    #[cfg(test)]
+    let _hold = ffmpeg_test_lock();
     let slots: Vec<Arc<ChildSlot>> = CHILDREN.lock().map(|g| g.iter().filter_map(|w| w.upgrade()).collect()).unwrap_or_default();
     for slot in slots {
         reap_slot(&slot);
@@ -135,10 +148,14 @@ pub struct CancellableDecode {
     pub cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 
+fn ffmpeg_program() -> String {
+    crate::toolpath::resolve("", "ffmpeg")
+}
+
 pub fn ffmpeg_available() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
-        Command::new("ffmpeg")
+        Command::new(ffmpeg_program())
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -187,7 +204,7 @@ impl AudioFactory for PassthroughFactory {
 pub struct FfmpegFactory;
 
 fn ffmpeg_command() -> Command {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(ffmpeg_program());
     // A terminal Ctrl+C is delivered to the whole foreground group. Encoder
     // children sit in their own group so the signal handler can stop them.
     #[cfg(unix)]
@@ -1083,6 +1100,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_emits_mp3_when_present() {
+        let _hold = ffmpeg_test_lock();
         if !ffmpeg_available() {
             eprintln!("ffmpeg not installed; encoder interface covered by IdentityFactory");
             return;

@@ -142,6 +142,166 @@ fn decode_text(body: &[u8]) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Cover {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+const COVER_MAX: usize = 1_500_000;
+
+/// Cover art from an ID3 APIC frame or a FLAC picture block. Other bytes are ignored.
+pub fn cover_bytes(buf: &[u8]) -> Option<Cover> {
+    if buf.len() >= 10 && buf.starts_with(b"ID3") {
+        return id3_apic(buf);
+    }
+    if buf.len() >= 4 && buf.starts_with(b"fLaC") {
+        return flac_picture(buf);
+    }
+    None
+}
+
+fn id3_apic(buf: &[u8]) -> Option<Cover> {
+    let size = synchsafe(&buf[6..10]);
+    let end = (10 + size).min(buf.len());
+    let ver = buf[3];
+    let mut i = 10;
+    while i + 10 <= end {
+        let id = &buf[i..i + 4];
+        if id == [0, 0, 0, 0] {
+            break;
+        }
+        let frame_len = if ver == 4 {
+            synchsafe(&buf[i + 4..i + 8])
+        } else {
+            u32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]) as usize
+        };
+        i += 10;
+        if i + frame_len > end || frame_len > COVER_MAX + 4096 {
+            break;
+        }
+        let body = &buf[i..i + frame_len];
+        i += frame_len;
+        if id == b"APIC" {
+            if let Some(cover) = parse_apic(body) {
+                return Some(cover);
+            }
+        }
+    }
+    None
+}
+
+fn parse_apic(body: &[u8]) -> Option<Cover> {
+    if body.len() < 4 {
+        return None;
+    }
+    let enc = body[0];
+    let (mime, rest) = latin_cstr(&body[1..])?;
+    if rest.is_empty() {
+        return None;
+    }
+    let rest = skip_encoded(&rest[1..], enc)?;
+    image_cover(&mime, rest)
+}
+
+fn latin_cstr(buf: &[u8]) -> Option<(String, &[u8])> {
+    let end = buf.iter().position(|b| *b == 0)?;
+    if end > 64 {
+        return None;
+    }
+    Some((String::from_utf8_lossy(&buf[..end]).to_string(), &buf[end + 1..]))
+}
+
+fn skip_encoded<'a>(buf: &'a [u8], enc: u8) -> Option<&'a [u8]> {
+    match enc {
+        1 | 2 => {
+            let mut i = 0;
+            if enc == 1 && buf.len() >= 2 && (buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF])) {
+                i = 2;
+            }
+            while i + 1 < buf.len() {
+                if buf[i] == 0 && buf[i + 1] == 0 {
+                    return Some(&buf[i + 2..]);
+                }
+                i += 2;
+            }
+            None
+        }
+        _ => {
+            let end = buf.iter().position(|b| *b == 0)?;
+            Some(&buf[end + 1..])
+        }
+    }
+}
+
+fn flac_picture(buf: &[u8]) -> Option<Cover> {
+    let mut i = 4;
+    for _ in 0..32 {
+        if i + 4 > buf.len() {
+            return None;
+        }
+        let last = buf[i] & 0x80 != 0;
+        let kind = buf[i] & 0x7F;
+        let len = u32::from_be_bytes([0, buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+        i += 4;
+        if i + len > buf.len() || len > COVER_MAX + 8192 {
+            return None;
+        }
+        let body = &buf[i..i + len];
+        i += len;
+        if kind == 6 {
+            if let Some(cover) = parse_flac_picture(body) {
+                return Some(cover);
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_flac_picture(body: &[u8]) -> Option<Cover> {
+    if body.len() < 32 {
+        return None;
+    }
+    let mime_len = u32::from_be_bytes(body[4..8].try_into().ok()?) as usize;
+    let mime_at = 8;
+    if mime_at + mime_len + 4 > body.len() || mime_len > 64 {
+        return None;
+    }
+    let mime = String::from_utf8_lossy(&body[mime_at..mime_at + mime_len]).to_string();
+    let desc_len = u32::from_be_bytes(body[mime_at + mime_len..mime_at + mime_len + 4].try_into().ok()?) as usize;
+    let data_at = mime_at + mime_len + 4 + desc_len + 16 + 4;
+    if data_at > body.len() {
+        return None;
+    }
+    let data_len = u32::from_be_bytes(body[data_at - 4..data_at].try_into().ok()?) as usize;
+    if data_at + data_len > body.len() {
+        return None;
+    }
+    image_cover(&mime, &body[data_at..data_at + data_len])
+}
+
+fn image_cover(declared: &str, bytes: &[u8]) -> Option<Cover> {
+    if bytes.is_empty() || bytes.len() > COVER_MAX {
+        return None;
+    }
+    let _declared = declared;
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    Some(Cover { mime: mime.into(), bytes: bytes.to_vec() })
+}
+
 fn decode_utf16(b: &[u8]) -> String {
     if b.len() < 2 {
         return String::new();
@@ -267,10 +427,14 @@ pub struct ImportReport {
 /// Copy audio from a directory on this machine into one station library.
 /// The directory must be absolute, contain no `..`, and not itself be a symlink.
 /// Symlinks inside it are never followed. A link that resolves outside the directory is a failure.
-pub fn import_folder(store: &Store, media_root: &Path, station_id: &str, dir: &Path, max_bytes: u64, actor: &str) -> Result<ImportReport, Error> {
+pub fn import_folder(store: &Store, media_root: &Path, station_id: &str, dir: &Path, max_bytes: u64, data_dir: &Path, actor: &str) -> Result<ImportReport, Error> {
     let station = store.station(station_id)?.ok_or(Error::NotFound)?;
     store.allow_track(&station.user_id, 1, 1)?;
     let root = folder_root(dir)?;
+    let data = data_dir.canonicalize().map_err(|_| Error::Invalid("path escapes the data directory".into()))?;
+    if !root.starts_with(&data) {
+        return Err(Error::Invalid("path escapes the data directory".into()));
+    }
     std::fs::create_dir_all(media_root)?;
     let mut report = ImportReport { imported: 0, skipped: 0, failed: 0 };
     visit(&root, &root, media_root, store, station_id, max_bytes, 0, &mut report);
@@ -515,22 +679,31 @@ mod tests {
         fs::write(outside.join("secret.mp3"), &secret).unwrap();
 
         let sneaky = folder.join("..").join("outside");
-        let err = import_folder(&store, &media, &sid, &sneaky, 1024, "admin").unwrap_err();
+        let err = import_folder(&store, &media, &sid, &sneaky, 1024, &dir, "admin").unwrap_err();
         assert_eq!(err, Error::Invalid("path escapes the folder".into()));
-        let err = import_folder(&store, &media, &sid, Path::new("music"), 1024, "admin").unwrap_err();
+        let err = import_folder(&store, &media, &sid, Path::new("music"), 1024, &dir, "admin").unwrap_err();
         assert_eq!(err, Error::Invalid("folder path must be absolute".into()));
 
         #[cfg(unix)]
         {
             let link = dir.join("linked");
             std::os::unix::fs::symlink(&folder, &link).unwrap();
-            let err = import_folder(&store, &media, &sid, &link, 1024, "admin").unwrap_err();
+            let err = import_folder(&store, &media, &sid, &link, 1024, &dir, "admin").unwrap_err();
             assert_eq!(err, Error::Invalid("path escapes the folder".into()));
             std::os::unix::fs::symlink(&outside, folder.join("via")).unwrap();
             std::os::unix::fs::symlink(outside.join("secret.mp3"), folder.join("secret.mp3")).unwrap();
         }
 
-        let report = import_folder(&store, &media, &sid, &folder, 1024, "admin").unwrap();
+        let outside_root = std::env::temp_dir().join(format!("navacast-not-data-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = fs::remove_dir_all(&outside_root);
+        fs::create_dir_all(&outside_root).unwrap();
+        fs::write(outside_root.join("secret.mp3"), &secret).unwrap();
+        let err = import_folder(&store, &media, &sid, &outside_root, 1024, &dir, "admin").unwrap_err();
+        assert_eq!(err, Error::Invalid("path escapes the data directory".into()));
+        assert!(!dir_contains(&media, b"OUTSIDE!!"));
+        let _ = fs::remove_dir_all(&outside_root);
+
+        let report = import_folder(&store, &media, &sid, &folder, 1024, &dir, "admin").unwrap();
         assert_eq!(report.imported, 0);
         #[cfg(unix)]
         assert!(report.failed >= 2, "links that leave the folder are refused");
@@ -558,7 +731,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("secret.mp3"), folder.join("secret.mp3")).unwrap();
 
-        let report = import_folder(&store, &media, &sid, &folder, 64, "admin").unwrap();
+        let report = import_folder(&store, &media, &sid, &folder, 64, &dir, "admin").unwrap();
         assert_eq!(report.imported, 2);
         assert_eq!(report.skipped, 1);
         #[cfg(unix)]
