@@ -1,209 +1,107 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NavaCast</title>
-  <meta name="description" content="On the air, in the channel, one login each. NavaCast is a self-hosted radio server with live takeover, recording, TeamSpeak 3 bots, and per-user permissions and quotas.">
-  <meta name="theme-color" content="#161513">
-  <link rel="icon" href="logo.png" type="image/png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lalezar&family=Vazirmatn:wght@400;500&display=swap">
+  <title>NavaCast — Self-hosted internet radio</title>
+  <meta name="description" content="Run AutoDJ, live shows and TeamSpeak 3 from one self-hosted radio server. Stream over Icecast and HLS with an English and Persian dashboard.">
+  <meta name="theme-color" content="#f8f6ef">
+  <link rel="icon" href="logo.png">
   <link rel="stylesheet" href="styles.css">
-  <script>document.documentElement.classList.add("js")</script>
 </head>
-<body>
-  <header class="site-header">
-    <div class="wrap bar">
-      <a class="brand" href="#top">
-        <img src="logo.png" alt="" width="28" height="28" onerror="this.onerror=null;this.src='logo.svg'">
-        <span>NavaCast</span>
+<body id="top">
+<header class="wrap">
+  <a class="brand" href="#top"><img src="logo.png" width="36" height="36" alt="">NavaCast</a>
+  <nav aria-label="Main">
+    <a href="#features">Features</a>
+    <a href="#desk">Dashboard</a>
+    <a href="#run">Setup</a>
+    <a class="outline" href="https://github.com/NimaBastani/NavaCast">GitHub ↗</a>
+  </nav>
+</header>
+<main>
+  <section class="hero wrap">
+    <div>
+      <a class="label release" href="https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.0">NavaCast 1.0.0 &nbsp; / &nbsp; Release notes ↗</a>
+      <h1>Your station.<br>Your <em>sound.</em></h1>
+      <p>Run a radio station on your own server. Schedule music, take over live and send the same show to web listeners and TeamSpeak 3.</p>
+      <div class="actions">
+        <a class="button" href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip">Download for Windows ↓</a>
+        <a class="text" href="#run">Build on Linux</a>
+      </div>
+    </div>
+    <div class="sleeve" aria-hidden="true">
+      <div class="record"><div class="center"><img src="logo.png" alt=""></div></div>
+      <div class="arm"></div>
+    </div>
+  </section>
+  <section id="desk">
+    <div class="wrap">
+      <div class="row">
+        <div><span class="label">The dashboard</span><h2>Behind the mic</h2></div>
+        <div class="languages" role="group" aria-label="Dashboard preview language">
+          <button aria-pressed="true" data-lang="en">English</button>
+          <button aria-pressed="false" data-lang="fa" lang="fa">فارسی</button>
+        </div>
+      </div>
+      <a class="screen" href="desk-en.png" aria-label="Open full dashboard preview">
+        <img src="desk-en.png" alt="NavaCast station dashboard in English">
       </a>
-      <nav aria-label="Page">
-        <a href="#radio">Radio</a>
-        <a href="#deck">Deck</a>
-        <a href="#channel">Channel</a>
-        <a href="#accounts">Accounts</a>
-        <a href="#listen">Listen</a>
-        <a href="#run">Run</a>
-        <a class="button button-small" href="https://github.com/NimaBastani/NavaCast/releases">Releases</a>
-      </nav>
     </div>
-  </header>
-
-  <main id="top">
-    <section class="band" id="radio">
-      <div class="wrap split">
-        <div class="copy reveal">
-          <p class="ident">
-            <img src="logo.png" alt="" width="36" height="36" onerror="this.onerror=null;this.src='logo.svg'">
-            <span>NavaCast</span>
-          </p>
-          <h1>On the air, in the channel, one login each.</h1>
-          <p>One process runs the station. AutoDJ plays the library, a live source can take the same mount, and the encoded audio goes to HTTP listeners and to HLS. Harbor, below, is on <code>/live</code> in AutoDJ, and people are already listening.</p>
-          <p>The desk is English until you switch it. Persian uses the name <span lang="fa">نوا کست</span>. The stream itself does not change language.</p>
-          <div class="actions">
-            <a class="button button-primary" href="https://github.com/NimaBastani/NavaCast/releases">Releases</a>
-            <a class="button button-secondary" href="https://github.com/NimaBastani/NavaCast">Repository</a>
-          </div>
-        </div>
-        <figure class="shot reveal">
-          <img src="desk.png" width="2160" height="640" alt="NavaCast overview. Mount /live on station Harbor is in AutoDJ, playing Harbor Trio, Late Ferry, with listeners on the mount.">
-        </figure>
-      </div>
-    </section>
-
-    <section class="band flip" id="deck">
-      <div class="wrap split">
-        <figure class="shot reveal">
-          <img src="playback.png" width="1346" height="962" alt="The Harbor deck on /live. Late Ferry by Harbor Trio is playing in AutoDJ, with seek, skip, shuffle, and repeat.">
-        </figure>
-        <div class="copy reveal">
-          <p class="eyebrow">Playback</p>
-          <h2>The same mount, live or AutoDJ.</h2>
-          <p>The deck is the mount. Skip, seek, shuffle, and repeat sit on the track that is already going out. Source, relay, and AutoDJ are three ways that one mount can be fed. Only one of them owns it.</p>
-          <p>A DJ connects with the Icecast source protocol. NavaCast decodes that source and re-encodes it on the mount, so the people already listening are not handed a new stream. AutoDJ holds. Seek waits until AutoDJ owns the mount again. When the DJ disconnects, AutoDJ continues on those same connections.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="outputs">
-      <div class="wrap split">
-        <div class="copy reveal">
-          <p class="eyebrow">Station</p>
-          <h2>Each station chooses where it plays.</h2>
-          <p>Public radio is the Icecast and HLS mount. Turn it off and the pump still runs, so a bot can keep playing after the public stream is quiet. The chips under Feeds are the TeamSpeak bots this station is sending to.</p>
-          <p>One bot follows one station. Switching the station crossfades and does not reconnect the bot. Deleting the station detaches the bot. It does not delete the bot.</p>
-        </div>
-        <figure class="shot reveal">
-          <img src="station.png" width="2240" height="774" alt="Harbor station page. Public radio is on, and the Harbor bot is selected as a feed.">
-        </figure>
-      </div>
-    </section>
-
-    <section class="band flip" id="library">
-      <div class="wrap split">
-        <figure class="shot reveal">
-          <img src="library.png" width="2240" height="1216" alt="Library for station Harbor. Four tracks, with artist, title, filename, and size.">
-        </figure>
-        <div class="copy reveal">
-          <p class="eyebrow">Library</p>
-          <h2>The tracks live with the station.</h2>
-          <p>Upload a file, or import a folder on the server. Titles and artists stay editable. A playlist such as Late set is what AutoDJ walks, and a weekly window can put that list on the mount without someone at the desk.</p>
-          <p>Accepted files are MP3, WAV, FLAC, Ogg, M4A, and AAC. What the native encoder can play on its own, and what needs ffmpeg, is in the README.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="recording">
-      <div class="wrap split">
-        <div class="copy reveal">
-          <p class="eyebrow">Recording</p>
-          <h2>The bytes the listener already heard.</h2>
-          <p>Recording writes the encoded stream, whether the mount is on AutoDJ, a live source, or a relay. One encoder, one file. The file stays under the data directory. Download it, replay it onto the mount, or queue it. The stream port does not serve it.</p>
-          <p>A cap on minutes ends the file. Stop ends it sooner. The row below is a short take of <code>/live</code> while Harbor was on the air.</p>
-        </div>
-        <figure class="shot reveal">
-          <img src="recordings.png" width="2152" height="580" alt="Recordings for /live. One mp3, eight seconds, with download, replay, and queue.">
-        </figure>
-      </div>
-    </section>
-
-    <section class="band flip" id="channel">
-      <div class="wrap split">
-        <figure class="shot reveal">
-          <img src="teamspeak.png" width="2144" height="390" alt="TeamSpeak tab. A bot named Harbor, disconnected, aimed at voice.harbor.example port 9987, with the Harbor station as what it would play.">
-        </figure>
-        <div class="copy reveal">
-          <p class="eyebrow">TeamSpeak</p>
-          <h2>A bot in the channel, on its own thread.</h2>
-          <p>A bot is a TeamSpeak 3 voice client, in the spirit of SinusBot. It is not a ServerQuery script, and it is not TeamSpeak 5. Opus goes out on the TeamSpeak voice port. Nothing new listens on the stream port.</p>
-          <p>Bots have their own tab. Add a host, the voice port (usually 9987), and a nickname, then connect. The live channel tree appears only while that bot is connected. Click a channel to join it. A lock means the channel has a password, and that is the only time the password field is shown. Passwords stay blank after you save. The connection log does not record them.</p>
-          <p>Each bot is its own thread. A stuck socket, a bad packet, or a failed reconnect in one bot does not stop Icecast, HLS, AutoDJ, the desk, or the other bots. If the bot falls behind, frames are dropped. The radio does not wait on TeamSpeak.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="band" id="accounts">
-      <div class="wrap split">
-        <div class="copy reveal">
-          <p class="eyebrow">Accounts</p>
-          <h2>One login each, with its own caps.</h2>
-          <p>The first admin is the owner and has no caps. There is no payment step. Selling an account means creating the user, setting the switches and the numbers, and handing over the login. Revoking is disable or delete.</p>
-          <p>Each permission is its own switch: stations, mounts, playlists, library upload, folder import, recordings, schedules, TeamSpeak bots, the listener list and kick, and live DJ takeover. Off returns 403. The check is in the API.</p>
-          <p>Each cap is a number: stations, mounts, playlists, library tracks, library bytes, TeamSpeak bots, recordings, and recording bytes. Leave it blank for no cap. Zero means that thing is not allowed. The cap is checked when the row is created, and deleting the row frees the slot. A user sees only their own rows, and cannot change their own permissions or quotas. Lena, opposite, can run two stations and four mounts. Folder import and live takeover are off.</p>
-        </div>
-        <figure class="shot reveal">
-          <img src="users.png" width="2144" height="1054" alt="Users tab, account lena. Folder import and live DJ takeover are off. Caps are 2 stations, 4 mounts, 8 playlists, and 200 tracks.">
-        </figure>
-      </div>
-    </section>
-
-    <section class="band flip" id="listen">
-      <div class="wrap split">
-        <figure class="shot reveal">
-          <img src="listen.png" width="1472" height="2090" alt="Public listener page for Harbor, Night jazz. The current track, a progress bar, an HLS player, and recent tracks.">
-        </figure>
-        <div class="copy reveal">
-          <p class="eyebrow">Listener</p>
-          <h2>A page with no desk on it.</h2>
-          <p>The listener page is the station's public face: the name, the genre, what is playing, and an HLS player. It has no admin controls. Recent tracks are the mount's own history.</p>
-          <p>Open it from the station, or go to <code>#/listen/</code> plus the station slug. The stream URL itself is still the mount, plain HTTP, for any player that speaks Icecast or HLS.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="run" id="run">
-      <div class="wrap">
-        <div class="copy reveal">
-          <p class="eyebrow">Run</p>
-          <h2>Start with the example config.</h2>
-          <p>A release is a Linux tar or <code>navad.exe</code> for Windows. The example file has no passwords. The first start creates the owner and prints the username, password, and API token once.</p>
-        </div>
-        <div class="run-grid reveal">
-          <article>
-            <h3>Linux</h3>
-            <pre><code>./navad --config navad.example.json</code></pre>
-          </article>
-          <article>
-            <h3>Windows</h3>
-            <pre><code>navad.exe --config navad.example.json</code></pre>
-          </article>
-        </div>
-        <dl class="addrs reveal">
-          <div><dt>Desk</dt><dd>127.0.0.1:8088</dd></div>
-          <div><dt>Stream</dt><dd>127.0.0.1:8000/live</dd></div>
-          <div><dt>HLS</dt><dd>127.0.0.1:8000/live/index.m3u8</dd></div>
-        </dl>
-        <p class="fine reveal">These are the defaults in the example. Bind address and public URL are separate. TLS ends at your proxy. NavaCast speaks plain HTTP. Ctrl+C stops the process. On Windows the same handler runs for the console control event.</p>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <div class="wrap foot">
-      <p>MIT</p>
-      <p class="foot-links">
-        <a href="https://github.com/NimaBastani/NavaCast">Repository</a>
-        <a href="https://github.com/NimaBastani/NavaCast/releases">Releases</a>
-      </p>
+  </section>
+  <section class="wrap" id="features">
+    <span class="label">Station tools</span>
+    <h2>From playlist to broadcast</h2>
+    <div class="grid">
+      <article id="what"><h3>Plan the week</h3><p>Schedule playlists, set crossfades and drop a station jingle between tracks. Connect a live encoder and AutoDJ picks up when you leave.</p></article>
+      <article><h3>Share a listening page</h3><p>Give each station a link with cover art, the current track and a choice of bitrates. Stream through HLS or an Icecast player.</p></article>
+      <article id="channel"><h3>Join TeamSpeak 3</h3><p>Route the show to a voice channel. Give listeners chat commands to request tracks and check what’s playing.</p></article>
+      <article id="accounts"><h3>Invite your DJs</h3><p>Give presenters individual logins and decide who can upload tracks, record shows or take over live. Set bandwidth limits per account.</p></article>
+      <article><h3>Keep recordings</h3><p>Record the encoded stream as listeners hear it. Set a storage limit and jump back to a saved show from the dashboard.</p></article>
+      <article><h3>Catch dead air</h3><p>Get a signed webhook when a stream goes quiet or a bot disconnects. Back up the library and database every night.</p></article>
     </div>
-  </footer>
-  <script>
-    const nodes = document.querySelectorAll(".reveal");
-    if (!("IntersectionObserver" in window)) {
-      nodes.forEach((node) => node.classList.add("in"));
-    } else {
-      const seen = new IntersectionObserver((entries) => {
-        entries.forEach((entry) => {
-          if (!entry.isIntersecting) return;
-          entry.target.classList.add("in");
-          seen.unobserve(entry.target);
-        });
-      }, { threshold: 0.18 });
-      nodes.forEach((node) => seen.observe(node));
-    }
-  </script>
+  </section>
+  <section id="run">
+    <div class="wrap">
+      <span class="label">Quick start</span>
+      <h2>Start your station</h2>
+      <details open><summary>Windows x64</summary>
+        <p>Extract the <a href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip">Windows ZIP</a>. For a fresh install, open PowerShell in that folder and run</p>
+        <pre><code>Copy-Item navad.example.json navad.json
+.\navad.exe --config navad.json</code></pre>
+      </details>
+      <details><summary>Linux from source</summary>
+        <p>Install Git, Rust with Cargo, Node.js with npm, CMake and a C compiler. Build the dashboard first so the server can embed it.</p>
+        <pre><code>git clone --branch v1.0.0 https://github.com/NimaBastani/NavaCast.git
+cd NavaCast
+npm ci --prefix web
+npm run build --prefix web
+cargo build --locked --release
+cp navad.example.json navad.json
+./target/release/navad --config navad.json</code></pre>
+      </details>
+      <p>Save the owner credentials printed on first launch. Open <code>http://127.0.0.1:8088</code> on the server to create a station.</p>
+      <a id="domain" class="text" href="https://github.com/NimaBastani/NavaCast#domain-and-reverse-proxy">Configure a domain and HTTPS ↗</a>
+    </div>
+  </section>
+</main>
+<footer class="wrap">
+  <a class="brand" href="#top">NavaCast</a>
+  <a href="https://github.com/NimaBastani/NavaCast/blob/main/LICENSE">MIT License</a>
+  <a href="https://github.com/NimaBastani/NavaCast/issues">Report an issue ↗</a>
+</footer>
+<script>
+  const preview = document.querySelector('.screen');
+  const buttons = document.querySelectorAll('[data-lang]');
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      for (const option of buttons) option.setAttribute('aria-pressed', option === button);
+      preview.href = 'desk-' + button.dataset.lang + '.png';
+      preview.firstElementChild.src = preview.href;
+      preview.firstElementChild.alt = 'NavaCast station dashboard in ' +
+        (button.dataset.lang === 'fa' ? 'Persian' : 'English');
+    });
+  }
+</script>
 </body>
 </html>

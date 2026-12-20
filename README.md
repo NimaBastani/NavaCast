@@ -1,6 +1,25 @@
 # NavaCast
 
-On the air, in the channel, one login each.
+**Self-hosted radio for live shows, scheduled playlists and TeamSpeak 3.**
+
+[Website](https://nimabastani.github.io/NavaCast/) · [Download Windows x64](https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip) · [Release notes](https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.0) · [Build on Linux](#build-on-linux) · [License](LICENSE)
+
+![NavaCast website and record player artwork](docs/cover.png)
+
+## Start on Windows
+
+Extract the Windows ZIP and open PowerShell in its folder. For a fresh install run
+
+```powershell
+Copy-Item navad.example.json navad.json
+.\navad.exe --config navad.json
+```
+
+Save the credentials shown on first launch. Open [the local dashboard](http://127.0.0.1:8088), create a station, add a mount named `/live` and start a playlist. See [Windows setup](WINDOWS.txt) for optional media tools.
+
+**Upgrading from an earlier build?** Stop the server, back up your complete data directory and configuration, and keep the original binaries until you verify playback. Reuse your configuration and working directory.
+
+## How it works
 
 NavaCast is a radio server. One process runs AutoDJ, accepts a live source, and sends the same encoded audio to HTTP listeners and to HLS. The same process can put that audio into a TeamSpeak 3 channel with a voice bot. The first admin is the owner and can hand each person their own login, with switches and caps. `navad` is the server. `navactl` is the control CLI. The dashboard is a React app embedded in `navad` after you build `web/`.
 
@@ -21,6 +40,12 @@ NavaCast is open source under the MIT License. See [LICENSE](LICENSE).
 - **Recording.** Each mount can save the encoded bytes listeners already hear, including live, AutoDJ, and relay. One encoder. Files stay under the data directory.
 - **TeamSpeak 3.** Bots live on their own tab. Each one is a voice client that joins a channel. A station page chooses whether the public stream is on and which bots that station feeds. Opus frames go out on the TeamSpeak voice port. Nothing new binds on the stream port.
 - **Accounts.** The first admin is the owner and has no caps. Everyone else signs in to the same desk and API and sees only their own stations, mounts, playlists, library, recordings, schedules, and TeamSpeak bots. The owner sets a switch for each action and a number for each cap. See [Accounts](#accounts).
+- **Backup.** The owner can back up now, and a backup runs every night. One archive under the data directory holds the SQLite database and the library. Restore replaces those two only. A bad or truncated archive is rejected and the live files stay.
+- **Webhook.** The owner sets one `http` or `https` URL. A mount that stays silent longer than the watchdog, or a TeamSpeak bot that drops, POSTs a small JSON event signed with HMAC-SHA256. The secret is never returned or logged. Loopback, link-local, and private addresses are rejected unless the owner turns on "allow private webhook". Redirects are checked again.
+- **Listener page.** `#/listen/<slug>` on the admin host (or the public listen address) shows the station, now playing, cover art when the file has any, and a play button. It is not the stream port and it has no admin controls. If public radio is off, the page says so and does not play.
+- **Bandwidth.** Next to the other quotas, a blank cap is unlimited. The number is bytes per second for that user's listeners combined. New listeners are refused when the cap is hit. Existing listeners are not cut mid-chunk. The owner is uncapped.
+- **Qualities.** A station can publish more than one bitrate of the same program. The listener page lists them and the player uses the one the person picks. An extra encoder runs on its own thread. If it fails, the others keep going.
+- **YouTube, SoundCloud, and Spotify.** A library user pastes a video, a playlist, or a music.youtube.com link, a SoundCloud track or set, or a public Spotify track, album, or playlist. Audio is downloaded with yt-dlp into the station library. Spotify contributes title and artist only. See [YouTube, SoundCloud, and Spotify](#youtube-soundcloud-and-spotify).
 - **Domain and reverse proxy.** Bind addresses and public URLs are separate. `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-For` are honored only from peers listed in `trusted_proxies`.
 
 ## Quick start
@@ -28,7 +53,7 @@ NavaCast is open source under the MIT License. See [LICENSE](LICENSE).
 Build the dashboard, then the binaries:
 
 ```bash
-cd web && npm install && npm run build && cd ..
+cd web && npm ci && npm run build && cd ..
 cargo build --release
 ```
 
@@ -80,6 +105,10 @@ Point an encoder at a mount with the Icecast source URL. The user is the mount s
 | `tz_offset_min` | `0` | Minutes added to UTC for schedule windows. |
 | `allow_private_relay` | `false` | Allow a relay to pull loopback, link-local, or private addresses. `NAVA_ALLOW_PRIVATE_RELAY` is `1`, `true`, `yes`, or `on`. |
 | `max_recording_bytes` | `1073741824` | Cap on all recording files together (1 GiB). `NAVA_MAX_RECORDING_BYTES`. |
+| `listen_backlog` | `4096` | Stream listen backlog. `NAVA_LISTEN_BACKLOG` (128â€“65535). |
+| `idle_timeout_sec` | `15` | Unfinished request headers, and a listener socket with no write progress, are dropped after this many seconds. `NAVA_IDLE_TIMEOUT_SEC` (1â€“120). |
+
+A large Icecast audience also needs a higher open-file limit on Linux (`ulimit -n 65536` or `LimitNOFILE=65536` for about 50,000 listeners) and `net.core.somaxconn` of at least 4096. Each listener is budgeted at 32 KiB plus one file descriptor. Linux may double the socket send buffer, so plan closer to 48 KiB when every queue is full. `max_conns_per_ip` stays 16 unless a carrier NAT needs more. A new mount still defaults to 100 listeners; set that mount's max listeners to 0 or at least 50000. The control port stays on loopback.
 
 Public URLs are stored without a trailing slash. `navad.json` is local configuration. Do not commit it. Keep using `navad.example.json` as the sample.
 
@@ -87,7 +116,7 @@ Public URLs are stored without a trailing slash. `navad.json` is local configura
 
 `stream_listen` and `http_listen` are bind addresses. `stream_public_url` and `http_public_url` are the names browsers and players use, for example `https://radio.example.com`. HLS playlists and the dashboard use those URLs.
 
-TLS terminates at the reverse proxy. `navad` speaks plain HTTP. A typical split is `/live/` to the stream port with buffering off, and `/` to the control port. Forwarded headers are trusted only when the socket peer is in `trusted_proxies`.
+TLS terminates at the reverse proxy. `navad` speaks plain HTTP. A typical split is `/live` and `/live/*` to the stream port with buffering off, and `/` to the control port. Forwarded headers are trusted only when the socket peer is in `trusted_proxies`.
 
 ```nginx
 server {
@@ -96,8 +125,8 @@ server {
     ssl_certificate     /etc/ssl/radio.crt;
     ssl_certificate_key /etc/ssl/radio.key;
 
-    location /live/ {
-        proxy_pass http://127.0.0.1:8000/live/;
+    location ~ ^/live(?:/|$) {
+        proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_buffering off;
         proxy_set_header Host $host;
@@ -152,7 +181,7 @@ The connection log records connected, joined a channel, a failed password, and d
 
 A stuck bot, a bad packet, a failed reconnect, or a panic in one bot does not stop Icecast, HLS, AutoDJ, or the other bots. Audio crosses a short queue. If the bot falls behind, frames are dropped. The radio does not wait on TeamSpeak.
 
-Playback can follow the station or a queue of tracks already in that station's library: pause, skip, stop, clear, drag to reorder, repeat one, and repeat all. There is no YouTube or other remote download.
+Playback can follow the station or a queue of tracks already in that station's library: pause, skip, stop, clear, drag to reorder, repeat one, and repeat all. The bot plays files that are already in the library. It does not open a remote stream of its own. A YouTube or Spotify import copies audio into that library first.
 
 Listeners in the channel can type commands. The prefix defaults to `!` and each command can be turned off: play, queue, skip, stop, now playing, volume, radio, and help. Commands can be limited to everyone or to one named server group, and they are rate-limited.
 
@@ -253,7 +282,7 @@ Each mount stores `ffmpeg`, `native`, or `opus`. The dashboard and `navactl moun
 
 | Id | Output | Requirement |
 | --- | --- | --- |
-| `ffmpeg` | MP3 (`audio/mpeg`) via `libmp3lame` | `ffmpeg` on `PATH` |
+| `ffmpeg` | MP3 (`audio/mpeg`) via `libmp3lame` | `ffmpeg` beside `navad`, then on `PATH` |
 | `native` | MP3 (`audio/mpeg`) via in-process LAME | none |
 | `opus` | Ogg Opus (`audio/ogg`) via in-process libopus | none |
 
@@ -309,6 +338,36 @@ navactl record delete --mount MOUNT_ID --all
 
 Start, stop, and delete are written to the audit log. If the disk write fails, the recording stops with `disk write failed` and the live stream stays up.
 
+## YouTube, SoundCloud, and Spotify
+
+On the Library page, paste one URL per line, or one playlist link, pick a playlist (or name a new one), and choose **Start import**. The import runs on its own thread, so the desk and the audio pump keep going. One progress list shows every track. When it finishes, the tracks that landed are in that playlist.
+
+| URL | What happens |
+| --- | --- |
+| YouTube video, playlist, or `music.youtube.com` | yt-dlp downloads the best audio into the station library. |
+| SoundCloud track or set on `soundcloud.com` | The track list is read, then each item is looked up on YouTube first. |
+| Spotify track, album, or playlist on `open.spotify.com` | NavaCast reads the public title and artist only. It does not download Spotify audio. Each track is searched on YouTube, then on SoundCloud if YouTube fails. |
+
+Each item tries YouTube first, with the same yt-dlp arguments, proxy, and cookies. If that item fails, NavaCast searches SoundCloud for the same title and artist and downloads that with the same arguments. If SoundCloud also fails, that item is marked failed and the rest of the playlist continues. The row shows YouTube or SoundCloud for the source that worked.
+
+Any other host, a `file:` URL, or a redirect off YouTube, SoundCloud, or Spotify is rejected. The tracks are ordinary library rows. Playlists and AutoDJ use them the same way as an upload. When the URL is a playlist or album and the account has the playlist permission, NavaCast also creates a station playlist and adds the tracks that landed.
+
+The account needs the library permission. Library track and byte quotas apply. One user cannot see another user's import.
+
+yt-dlp is an external program. The owner sets its path on the Library page. When that path is empty, NavaCast uses `yt-dlp` beside the `navad` executable and then `yt-dlp` on `PATH`. A path the owner set is used as given. If that program is missing, the page says so.
+
+The same owner-only form sets the import proxy: off, or HTTP, HTTPS, or SOCKS5, with host, port, and an optional username and password. The password is stored and is not returned or written to the audit log. The proxy is passed only to yt-dlp and to the Spotify title request. Icecast, HLS, TeamSpeak, and the relay do not use it. A bad proxy fails the import. It does not freeze the desk.
+
+Under **YouTube cookies** on that form, the owner sets a cookies file, or a browser name when no file is set. The file is a `cookies.txt` path on this server. The browser is chrome, edge, firefox, or brave. On a server with no browser, leave that empty and use the file. `--cookies` or `--cookies-from-browser` is added to every yt-dlp argument list in the job, including each Spotify `ytsearch` and each download. The file must exist and be a regular file before the import starts. The panel shows that a file is set. It does not show the path or the file contents. A YouTube sign-in failure is one line: "YouTube asked for a sign-in. Set a cookies file."
+
+| Method | Path | |
+| --- | --- | --- |
+| `POST` | `/api/media/sources` | Body `{"station_id","url"}`. Starts the import and returns the job. Library permission. |
+| `GET` | `/api/media/sources` | This user's jobs, plus whether yt-dlp was found. |
+| `GET` | `/api/media/sources/:id` | One job. Another user's id is not found. |
+| `GET` | `/api/settings/sources` | Owner. Proxy fields, the yt-dlp path, `cookies_file_set`, and `cookies_browser`. The password is only `password_set`. The cookies path is not returned. |
+| `PATCH` | `/api/settings/sources` | Owner. A blank password keeps the saved one. `clear_password: true` removes it. A blank cookies path keeps the saved file. `clear_cookies_file: true` removes it. |
+
 ## Security
 
 - The control API binds to localhost unless you change `http_listen`. The stream port does not serve admin routes. `public_listen`, when set, serves the listener UI and `/api/public/*` only.
@@ -320,15 +379,16 @@ Start, stop, and delete are written to the audit log. If the disk write fails, t
 - Uploads are size-capped. Media ids are generated by the server. Request paths cannot traverse out of the media directory.
 - Relay targets follow the rules in the previous section. Leave `allow_private_relay` false unless you mean to pull a private address.
 - Source passwords are at least 4 characters. Admin passwords are at least 8. Neither belongs in `navad.json`, in shell history you share, or in this repository.
+- YouTube, SoundCloud, and Spotify imports accept only those hosts. `file:` URLs and redirects onto any other host are refused. yt-dlp is started with an argument list, not a shell string. The import proxy is not attached to relay, Icecast, HLS, or TeamSpeak requests. The proxy password is not included in API responses or the audit log. The cookies file is not read by NavaCast, and its contents are not returned, logged, or stored on a job. The path is not included in API responses, job errors, or the audit log.
 
 ## Build on Linux
 
 You need a Rust toolchain (`cargo`), Node.js and npm, and a C toolchain with CMake. libopus is compiled while `navad` builds. `ffmpeg` is optional and is used only when a mount selects that encoder.
 
-The lockfile pins the TLS crates to the Rust 1.83 dependency graph.
+Use a current stable Rust toolchain and keep Cargo.lock in place.
 
 ```bash
-cd web && npm install && npm run build && cd ..
+cd web && npm ci && npm run build && cd ..
 cargo build --release
 cargo test
 ```
@@ -344,7 +404,7 @@ The Windows build used by this tree is the GNU target `x86_64-pc-windows-gnu`. T
 Build the dashboard first, on either operating system:
 
 ```bash
-cd web && npm install && npm run build && cd ..
+cd web && npm ci && npm run build && cd ..
 rustup target add x86_64-pc-windows-gnu
 RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-pc-windows-gnu
 ```
@@ -356,9 +416,9 @@ Outputs:
 - `target/x86_64-pc-windows-gnu/release/navad.exe`
 - `target/x86_64-pc-windows-gnu/release/navactl.exe`
 
-Ship those with `navad.example.json`. On the Windows host, install `ffmpeg.exe` on `PATH` only if a mount uses the `ffmpeg` encoder. Native MP3 and Opus do not need an extra DLL.
+Ship those with `navad.example.json`. `ffmpeg.exe` beside `navad.exe` is used for the ffmpeg encoder before `PATH`. `yt-dlp.exe` beside `navad.exe` is used when the import path is empty, before `PATH`. A path the owner set is used as given. Native MP3 and Opus do not need an extra DLL. That same form is where the owner sets an HTTP, HTTPS, or SOCKS5 proxy for those imports only, and where the owner sets a YouTube cookies file.
 
-A prebuilt 64-bit zip is not produced by `cargo build`. Operators who only have the binaries can follow `WINDOWS.txt`.
+For binary installs, follow [WINDOWS.txt](WINDOWS.txt).
 
 ## Tests
 
