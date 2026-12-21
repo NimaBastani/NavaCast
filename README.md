@@ -2,7 +2,7 @@
 
 **Self-hosted radio for live shows, scheduled playlists and TeamSpeak 3.**
 
-[Website](https://nimabastani.github.io/NavaCast/) · [Download Windows x64](https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip) · [Release notes](https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.0) · [Build on Linux](#build-on-linux) · [License](LICENSE)
+[Website](https://nimabastani.github.io/NavaCast/) · [Download Windows x64](https://github.com/NimaBastani/NavaCast/releases/download/v1.0.1/navacast-windows-x64.zip) · [Release notes](https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.1) · [Build on Linux](#build-on-linux) · [License](LICENSE)
 
 ![NavaCast website and record player artwork](docs/cover.png)
 

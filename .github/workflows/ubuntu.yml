@@ -1,0 +1,49 @@
+name: Ubuntu release build
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libssl-dev libmp3lame-dev libopus-dev
+          rustup default stable
+      - name: Build dashboard
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+      - name: Build server and CLI
+        run: cargo build --locked --release
+      - name: Check streaming and listener limits
+        run: cargo test --locked --release --lib -- stream::tests limit::tests --test-threads=1
+      - name: Package Ubuntu x64
+        run: |
+          dir=navacast-ubuntu-x64
+          mkdir "$dir"
+          install -m 755 target/release/navad target/release/navactl "$dir/"
+          cp LICENSE UBUNTU.txt navacast.service navad.example.json "$dir/"
+          "$dir/navad" --help
+          "$dir/navactl" --help
+          ldd "$dir/navad"
+          tar -czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: navacast-ubuntu-x64
+          path: navacast-ubuntu-x64.tar.gz
+          if-no-files-found: error

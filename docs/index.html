@@ -23,12 +23,12 @@
 <main>
   <section class="hero wrap">
     <div>
-      <a class="label release" href="https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.0">NavaCast 1.0.0 &nbsp; / &nbsp; Release notes ↗</a>
+      <a class="label release" href="https://github.com/NimaBastani/NavaCast/releases/tag/v1.0.1">NavaCast 1.0.1 &nbsp; / &nbsp; Release notes ↗</a>
       <h1>Your station.<br>Your <em>sound.</em></h1>
       <p>Run a radio station on your own server. Schedule music, take over live and send the same show to web listeners and TeamSpeak 3.</p>
       <div class="actions">
-        <a class="button" href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip">Download for Windows ↓</a>
-        <a class="text" href="#run">Build on Linux</a>
+        <a class="button" href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.1/navacast-windows-x64.zip">Download for Windows ↓</a>
+        <a class="text" href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.1/navacast-ubuntu-x64.tar.gz">Ubuntu x64 ↓</a>
       </div>
     </div>
     <div class="sleeve" aria-hidden="true">
@@ -67,13 +67,20 @@
       <span class="label">Quick start</span>
       <h2>Start your station</h2>
       <details open><summary>Windows x64</summary>
-        <p>Extract the <a href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.0/navacast-windows-x64.zip">Windows ZIP</a>. For a fresh install, open PowerShell in that folder and run</p>
+        <p>Extract the <a href="https://github.com/NimaBastani/NavaCast/releases/download/v1.0.1/navacast-windows-x64.zip">Windows ZIP</a>. For a fresh install, open PowerShell in that folder and run</p>
         <pre><code>Copy-Item navad.example.json navad.json
 .\navad.exe --config navad.json</code></pre>
       </details>
+      <details><summary>Ubuntu x64</summary>
+        <p>For a fresh install, run these commands from the download directory.</p>
+        <pre><code>tar -xzf navacast-ubuntu-x64.tar.gz
+cd navacast-ubuntu-x64
+cp navad.example.json navad.json
+./navad --config navad.json</code></pre>
+      </details>
       <details><summary>Linux from source</summary>
         <p>Install Git, Rust with Cargo, Node.js with npm, CMake and a C compiler. Build the dashboard first so the server can embed it.</p>
-        <pre><code>git clone --branch v1.0.0 https://github.com/NimaBastani/NavaCast.git
+        <pre><code>git clone --branch v1.0.1 https://github.com/NimaBastani/NavaCast.git
 cd NavaCast
 npm ci --prefix web
 npm run build --prefix web

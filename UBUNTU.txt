@@ -2,19 +2,7 @@ NavaCast for 64-bit Ubuntu
 ==========================
 
 This folder contains navad (the server), navactl (the control CLI),
-yt-dlp, ffmpeg, navacast.service, and navad.example.json (a sample
-configuration with no passwords).
-
-yt-dlp is the official standalone Linux binary. ffmpeg is a static
-linux64 build. Neither one is a pip or apt package. Leave them in this
-folder, next to navad. Do not install yt-dlp or ffmpeg separately.
-
-navad and navactl are static-pie binaries. They do not need libgcc or
-libssl on the server.
-
-NavaCast is released under the MIT License. The LICENSE file in the source
-tree is the full text. The ffmpeg binary in this folder is the GPL build
-from https://johnvansickle.com/ffmpeg/ (ffmpeg 7.0.2-static).
+navacast.service, a sample configuration and the MIT license (LICENSE).
 
 1. Copy navad.example.json to navad.json. Edit listen addresses and public
    URLs for this machine. Leave passwords out of the file.
@@ -49,16 +37,14 @@ from https://johnvansickle.com/ffmpeg/ (ffmpeg 7.0.2-static).
      export NAVA_TOKEN=the-token-from-first-start
      ./navactl health
 
-5. yt-dlp and ffmpeg are already in this folder. When the yt-dlp path on
-   the Library page is empty, navad runs the yt-dlp beside it before
-   anything on PATH. When a mount uses the ffmpeg encoder, navad runs the
-   ffmpeg beside it before PATH. If you set an explicit path, that path
-   is used and these copies are left alone.
+5. Native MP3 and Opus are built in. Install FFmpeg for additional
+   audio formats and yt-dlp for online imports. On Ubuntu run
 
-   Keep the executable bit on yt-dlp and ffmpeg (chmod +x yt-dlp ffmpeg
-   if a copy dropped it). The native MP3 encoder and the Opus encoder are
-   linked into navad. They do not need ffmpeg. A new mount uses ffmpeg
-   when this folder's ffmpeg runs, and native MP3 otherwise.
+     sudo apt update
+     sudo apt install ffmpeg yt-dlp
+
+   For newer yt-dlp builds see https://github.com/yt-dlp/yt-dlp/releases
+   Ensure both tools are on the service PATH or executable beside navad.
 
 6. YouTube cookies. This server has no browser. On the Library page, under
    YouTube cookies, set a cookies file and leave the browser empty. The
@@ -121,7 +107,7 @@ from https://johnvansickle.com/ffmpeg/ (ffmpeg 7.0.2-static).
    The unit is After=network-online.target, Restart=on-failure,
    RestartSec=3, and LimitNOFILE=65536. WorkingDirectory is
    /opt/navacast/navacast-ubuntu-x64. ExecStart runs ./navad there
-   (--config navad.json). yt-dlp and ffmpeg stay beside navad.
+   (--config navad.json).
 
    The first start prints the owner username, password, and token to the
    journal. Read them once, then store them. They are not shown again.
