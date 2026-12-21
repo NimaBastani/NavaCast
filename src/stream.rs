@@ -411,7 +411,7 @@ fn handle_get(mut conn: Conn, peer: SocketAddr, head: Head, engine: Arc<Engine>)
         let _ = write_simple(&mut conn.sock, 404, "not found");
         return Ok(());
     }
-    let ip = peer.ip().to_string();
+    let ip = engine.listener_ip(&peer.to_string(), head.get("x-forwarded-for"));
     if let Err(err) = engine.listener_allowed(&mount, &ip) {
         let code = if matches!(err, Error::Limit) { 503 } else { 404 };
         let _ = write_simple(&mut conn.sock, code, "unavailable");
@@ -833,6 +833,39 @@ mod tests {
             }
         }
         panic!("autodj did not resume");
+    }
+
+    #[test]
+    fn proxied_listeners_have_separate_ip_limits() {
+        let dir = std::env::temp_dir().join(format!("radio-proxy-{}", uniq()));
+        let (engine, _) = engine_pcm(dir, 16, false, 320_000);
+        engine.set_trusted(crate::limit::Trusted::parse(&["127.0.0.1".into()]));
+        let handle = spawn("127.0.0.1:0", Arc::clone(&engine), Duration::from_secs(2)).unwrap();
+        let connect = |ip: &str| {
+            let mut socket = TcpStream::connect(handle.addr).unwrap();
+            write!(socket, "GET /live HTTP/1.0\r\nX-Forwarded-For: {ip}\r\n\r\n").unwrap();
+            let (code, _) = read_http(&mut socket);
+            (code, socket)
+        };
+        let mut listeners = Vec::new();
+        for _ in 0..8 {
+            let (code, socket) = connect("203.0.113.10");
+            assert_eq!(code, 200);
+            listeners.push(socket);
+        }
+        let start = Instant::now();
+        while engine.status()[0].listener_rows.len() < 8 {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rows = &engine.status()[0].listener_rows;
+        assert!(rows.iter().all(|row| row.ip == "203.0.113.xxx"));
+        assert_eq!(connect("198.51.100.1, 203.0.113.10").0, 503);
+        assert_eq!(connect("198.51.100.1").0, 200);
+        engine.kick("/live", rows[0].id).unwrap();
+        assert_eq!(connect("203.0.113.10").0, 200);
+        drop(listeners);
+        engine.shutdown();
     }
 
     #[test]

@@ -463,6 +463,11 @@ impl Engine {
     pub fn meta_int(&self) -> usize { self.opts.meta_int }
 
     /// Checks listener, bandwidth, and per-IP caps without taking a slot.
+    pub(crate) fn listener_ip(&self, peer: &str, forwarded: Option<&str>) -> String {
+        let trusted = self.trusted.read().expect("trusted");
+        crate::limit::client_ip(peer, forwarded, &trusted)
+    }
+
     pub fn listener_allowed(&self, path: &str, ip: &str) -> Result<(), Error> {
         if let Some(q) = self.quality(path) {
             let parent = self.mount_by_id(&q.parent_id).ok_or(Error::NotFound)?;
